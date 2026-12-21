@@ -1,7 +1,7 @@
-name: Build Pi tmux preview
-on:
+name: Build native Pi preview
+"on":
   push:
-    branches: [ci-pi-tmux]
+    branches: [ci-pi-native]
 permissions:
   contents: read
 jobs:
@@ -10,6 +10,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     env:
+      SOURCE_SHA: 409c6242728964a5a141b10b2de307331258e455
       CMUX_DEV_BACKEND_MODE: local
       CMUX_SKIP_ZIG_BUILD: "1"
       CMUX_GHOSTTYKIT_PREPROVISIONED: "1"
@@ -17,13 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 409c6242728964a5a141b10b2de307331258e455
+          ref: ${{ env.SOURCE_SHA }}
           submodules: recursive
           persist-credentials: false
       - name: Select Xcode 26
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 409c6242728964a5a141b10b2de307331258e455
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           CMUX_CI_MAX_MACOS_SDK_MAJOR=26 ./scripts/select-ci-xcode.sh
       - name: Apply the verified SSH paste fix from simjak (manaflow-ai/cmux#21689)
         run: |
@@ -102,32 +103,77 @@ jobs:
       - name: Build isolated Pi preview
         run: |
           set -euo pipefail
+          log=/tmp/cmux-reload-pinative.log
+          summary="$RUNNER_TEMP/reload.log"
           (
-            log=/tmp/cmux-reload-pitmux.log
             while sleep 60; do
               if test -s "$log"; then
                 wc -l "$log"
                 df -h . | tail -1
-                tail -n 100 "$log" | awk '/^(==|SwiftCompile |SwiftDriver |CompileSwift |CompileC |Ld |PhaseScriptExecution | *Compiling | *Building | *Finished |.*: error:)/ {print substr($0,1,190)}' | tail -3
+                tail -n 100 "$log" | awk '/^(==>|SwiftCompile |SwiftDriver |CompileSwift |CompileC |Ld |PhaseScriptExecution | *Compiling | *Building | *Finished )/ {print $1}' | tail -3
               fi
             done
           ) &
           progress_pid=$!
-          trap 'kill "$progress_pid" || true' EXIT
-          ./scripts/reload.sh --tag pitmux --swift-frontend-workaround --no-global-cli-links \
-            --derived-data "$RUNNER_TEMP/cmux-build" 2>&1 | tee "$RUNNER_TEMP/reload.log"
-          app="$(awk '/^App path:/{getline; sub(/^  /,""); print; exit}' "$RUNNER_TEMP/reload.log")"
+          trap 'kill "$progress_pid" 2>/dev/null || true' EXIT
+          ./scripts/reload.sh --tag pinative --swift-frontend-workaround --no-global-cli-links \
+            --derived-data "$RUNNER_TEMP/cmux-build" >"$summary" 2>&1 || {
+              rc=$?
+              echo "::error::reload.sh failed (exit $rc); filtered build diagnostics follow"
+              # reload.sh can dump the entire Xcode log on failure. Keep the actual errors,
+              # even when buried before the final build summary, not the environment dump.
+              logs=("$summary")
+              if test -s "$log"; then logs+=("$log"); fi
+              LC_ALL=C awk '
+                /^[[:space:]]*(export |[[:alnum:]_]+=)/ {next}
+                tolower($0) ~ /(password|secret|token|authorization|credential)[ :=]/ {next}
+                /error:|fatal:|^ld:|^Undefined symbols|referenced from:|failed with|BUILD (FAILED|INTERRUPTED)|reload FAILED|not found|No such file|Permission denied/ {
+                  gsub(ENVIRON["GITHUB_WORKSPACE"], "<source>")
+                  gsub(ENVIRON["RUNNER_TEMP"], "<temp>")
+                  gsub(ENVIRON["HOME"], "~")
+                  line = substr($0,1,500)
+                  if (seen[line]++) next
+                  print "  " line
+                  if (++n >= 60) exit
+                }' "${logs[@]}"
+              exit "$rc"
+            }
+          app="$(awk '/^App path:/{getline; sub(/^  /,""); print; exit}' "$summary")"
           test -d "$app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.cmuxterm.app.debug.pitmux
           cmp Resources/bin/cmux-tmux-agent.py "$app/Contents/Resources/bin/cmux-tmux-agent.py"
-          codesign --verify "$app"
+          # Finder reads LSEnvironment before the app starts. Let cmux resolve its own
+          # resources at the install location rather than shipping build-machine paths.
+          plist="$app/Contents/Info.plist"
+          python3 - "$plist" <<'PY'
+          import os, pathlib, plistlib, sys
+          path = pathlib.Path(sys.argv[1])
+          info = plistlib.loads(path.read_bytes())
+          env = info['LSEnvironment']
+          if (info['CFBundleIdentifier'] != 'com.cmuxterm.app.debug.pinative'
+                  or env['CMUX_BUNDLE_ID'] != info['CFBundleIdentifier']
+                  or env['CMUX_TAG'] != 'pinative'
+                  or env['CMUX_SOCKET_PATH'] != '/tmp/cmux-debug-pinative.sock'):
+              sys.exit('Unexpected tagged app identity')
+          for key in ('CMUXD_UNIX_PATH', 'CMUXTERM_REPO_ROOT', 'CMUX_BUNDLED_CLI_PATH',
+                      'CMUX_SHELL_INTEGRATION_DIR', 'CMUX_REMOTE_DAEMON_ALLOW_LOCAL_BUILD'):
+              env.pop(key, None)
+          env['CMUX_SOCKET_MODE'] = 'cmuxOnly'
+          roots = [os.environ[k] for k in ('HOME', 'GITHUB_WORKSPACE', 'RUNNER_TEMP')]
+          if any(root in value for value in env.values() for root in roots):
+              sys.exit('Runner path in LSEnvironment')
+          path.write_bytes(plistlib.dumps(info, sort_keys=False))
+          PY
+          plutil -lint "$plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSEnvironment:CMUX_SOCKET_MODE' "$plist")" = cmuxOnly
+          codesign --force --sign - --timestamp=none --generate-entitlement-der "$app"
+          codesign --verify --strict --verbose=2 "$app"
           mkdir -p "$RUNNER_TEMP/output"
           cd "$RUNNER_TEMP/output"
-          ditto -c -k --sequesterRsrc --keepParent "$app" cmux-pitmux.zip
-          shasum -a 256 cmux-pitmux.zip | tee SHA256SUMS
+          ditto -c -k --sequesterRsrc --keepParent "$app" cmux-pinative.zip
+          shasum -a 256 cmux-pinative.zip | tee SHA256SUMS
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: cmux-pitmux-409c6242-paste-c4a1a05c
+          name: cmux-pinative-${{ env.SOURCE_SHA }}-paste-c4a1a05c
           path: ${{ runner.temp }}/output/
           if-no-files-found: error
           compression-level: 0
