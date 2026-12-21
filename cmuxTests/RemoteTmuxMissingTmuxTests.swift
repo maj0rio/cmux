@@ -112,6 +112,17 @@ import Testing
         #expect(sessions.isEmpty)
     }
 
+    @Test func sshExitingBeforeReadingPrivateInputReturnsFailureWithoutSIGPIPE() async throws {
+        let transport = RemoteTmuxSSHTransport(
+            host: RemoteTmuxHost(destination: "user@host"),
+            sshExecutablePath: "/usr/bin/false"
+        )
+        // Exceed the pipe capacity so the write cannot finish before the reader exits.
+        let result = try await transport.run(["python3"], privateInput: Data(repeating: 1, count: 131_072))
+        #expect(result.exitCode == 1)
+        #expect(result.stdout.isEmpty)
+    }
+
     @Test func authFailureStillPreservesCommandFailedForInteractiveRetry() async throws {
         let stderr = "user@host: Permission denied (publickey,password)."
         let env = try FakeSSHEnvironment(exitCode: 255, stderr: stderr)
