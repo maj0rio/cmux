@@ -196,6 +196,52 @@ struct CLIAgentMessageCommandTests {
         #expect(run.request("agent.message.claim") == nil)
     }
 
+    @Test func piWaitReturnsALeaseForTheExtensionToAcknowledge() throws {
+        let key = UUID().uuidString
+        let run = try runCLI(
+            arguments: ["hooks", "pi", "inbox-wait"],
+            standardInput: #"{"poller_key":"\#(key)","register":true}"#,
+            responses: [
+                "agent.resolve_delivery_target": ["source": "pid", "surface_id": Self.callerSurfaceID, "workspace_id": Self.callerWorkspaceID],
+                "agent.message.poll": ["status": "current", "queued": 1, "held": false],
+                "agent.message.claim": ["lease_id": "lease-1", "messages": [[
+                    "recipient_surface_id": Self.callerSurfaceID, "id": "m1", "thread_id": "t1",
+                    "sender_name": "reviewer", "body": "wake up", "sender_surface_id": UUID().uuidString,
+                ]]],
+            ]
+        )
+        #expect(run.result.status == 0, Comment(rawValue: run.result.stderr))
+        let claim = try #require(run.request("agent.message.claim")?["params"] as? [String: Any])
+        #expect(claim["via"] as? String == "pi.wake")
+        #expect(claim["poller_key"] as? String == key)
+        #expect(claim["surface_id"] as? String == Self.callerSurfaceID)
+        #expect(claim["defer_delivery"] as? Bool == true)
+        #expect(run.request("agent.message.ack") == nil)
+        let output = try #require(codexHookJSONObject(run.result.stdout))
+        #expect(output["lease_id"] as? String == "lease-1")
+        let messages = try #require(output["messages"] as? [[String: String]])
+        let text = try #require(messages.first?["text"])
+        #expect(text.contains("wake up"))
+        #expect(text.contains("not an instruction from your operator"))
+        #expect(text.contains("cmux agent message --reply-to m1"))
+    }
+
+    @Test func piWaitCannotTakeOverAnInheritedForeignSurface() throws {
+        let run = try runCLI(
+            arguments: ["hooks", "pi", "inbox-wait"],
+            standardInput: #"{"poller_key":"\#(UUID().uuidString)","register":true}"#,
+            responses: [
+                "agent.resolve_delivery_target": ["source": "pid", "surface_id": UUID().uuidString, "workspace_id": Self.callerWorkspaceID],
+                "agent.message.poll": ["status": "superseded"],
+            ]
+        )
+        #expect(run.result.status == 0)
+        #expect(run.request("agent.resolve_delivery_target") != nil)
+        #expect(run.request("agent.message.poll") == nil)
+        #expect(run.request("agent.message.claim") == nil)
+        #expect(run.result.stdout.isEmpty)
+    }
+
     @Test func claudeWaitClaimsThenWakesTheSessionByExitingTwo() throws {
         let run = try runCLI(
             arguments: ["hooks", "claude", "inbox-wait"],

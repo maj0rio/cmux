@@ -53,6 +53,130 @@ assert.equal(finishTurn(states, 'helpers', {turn_id: 'finish-explicit'}), 'finis
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_agent_inbox_wakes_idle_and_follows_up_without_typing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'bridge.ts').write_text(extension_source())
+            (root / 'package.json').write_text(json.dumps({
+                'name': '@earendil-works/pi-coding-agent', 'version': '1.8.0', 'type': 'module'}))
+            cli = root / 'cmux'
+            cli.write_text(r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+raw = sys.stdin.read()
+params = json.loads(raw) if raw else {}
+result = {}
+if args[:3] == ['hooks', 'pi', 'session-start']:
+    result = {'surface_id': os.environ['CMUX_SURFACE_ID'], 'workspace_id': os.environ['CMUX_WORKSPACE_ID']}
+if args == ['hooks', 'pi', 'inbox-wait']:
+    with open('waits', 'a') as f:
+        f.write(json.dumps(params)+'\n')
+    n = len(Path('waits').read_text().splitlines())
+    if n > 2:
+        sys.exit(0)  # superseded poller
+    # Lost ACK followed by redelivery in a batch with a new message.
+    result = {'surface_id': os.environ['CMUX_SURFACE_ID'], 'lease_id': 'lease'+str(n),
+              'messages': [{'id': str(i), 'text': f'Reply with: cmux agent message --reply-to {i} "<text>"\nbody-{i}'}
+                           for i in range(1, n+1)]}
+if args[:1] == ['rpc']:
+    rpc = json.loads(args[2])
+    if args[1] == 'agent.message.ack':
+        with open('acks', 'a') as f:
+            f.write(json.dumps(rpc)+'\n')
+        result = {'messages': [] if rpc['lease_id'] == 'lease1' else [{'id': '1'}, {'id': '2'}]}
+    if args[1] == 'agent.message.mark_read':
+        Path('read').write_text(json.dumps(rpc))
+print(json.dumps(result))
+''')
+            cli.chmod(0o755)
+            (root / 'pi').write_text(r'''
+import assert from 'node:assert/strict';
+import {existsSync, readFileSync, watch} from 'node:fs';
+import bridge from './bridge.ts';
+const handlers = new Map(), delivered = [];
+let busy = false;
+const ctx = {cwd: process.cwd(), mode: 'tui', hasUI: true, isIdle: () => !busy,
+  ui: {confirm(){}, select(){}, input(){}, setEditorText(){throw Error('touched draft');}},
+  sessionManager: {getSessionId: () => 'receiver'}};
+const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
+const deadline = setTimeout(() => { throw Error(`inbox did not deliver: ${delivered.length} messages`); }, 8000);
+const complete = new Promise(resolve => {
+  const watcher = watch('.', () => {
+    if (!existsSync('read')) return;
+    watcher.close(); resolve();
+  });
+});
+bridge({on(name, fn) {handlers.set(name, fn);}, sendMessage(message, options) {
+  assert.equal(options.triggerTurn, true);
+  assert.equal(options.deliverAs, 'followUp');
+  assert.equal(message.display, true);
+  assert.equal(message.customType, 'cmux-agent-message');
+  assert.ok(!existsSync('read'));
+  delivered.push(message.content);
+  if (!busy) {busy = true; emit('agent_start');}
+  emit('message_start', {message: {...message, role:'custom'}});
+  if (delivered.length === 2) {
+    busy = false;
+    emit('agent_end', {messages: [{role:'assistant', content:'done'}]});
+    emit('agent_settled');
+  }
+}});
+await emit('session_start');
+await complete;
+await emit('session_shutdown', {reason:'quit'});
+clearTimeout(deadline);
+assert.equal(delivered.length, 2);
+assert.match(delivered[0], /--reply-to 1/);
+assert.match(delivered[1], /--reply-to 2/);
+assert.doesNotMatch(delivered[1], /body-1/);
+''')
+            env = dict(PATH=os.environ['PATH'], HOME=str(root), CMUX_PI_CMUX_BIN=str(cli),
+                       CMUX_SURFACE_ID=str(uuid.uuid4()), CMUX_WORKSPACE_ID=str(uuid.uuid4()),
+                       CMUX_SOCKET_PATH=str(root / 'cmux.sock'), CMUX_DEBUG_LOG=str(root / 'diagnostics'))
+            result = subprocess.run([shutil.which('bun') or 'node', str(root / 'pi')], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            waits = [json.loads(line) for line in (root / 'waits').read_text().splitlines()]
+            self.assertTrue(waits[0]['register'])
+            self.assertFalse(waits[1]['register'])
+            acks = [json.loads(line) for line in (root / 'acks').read_text().splitlines()]
+            self.assertEqual([ack['lease_id'] for ack in acks], ['lease1', 'lease2'])
+            for ack in acks:
+                self.assertEqual(ack['poller_key'], waits[0]['poller_key'])
+                self.assertEqual(ack['surface_id'], env['CMUX_SURFACE_ID'])
+            self.assertCountEqual(json.loads((root / 'read').read_text())['ids'], ['1', '2'])
+
+    def test_agent_inbox_excludes_inherited_and_noninteractive_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'bridge.ts').write_text(extension_source())
+            cli = root / 'cmux'
+            cli.write_text('''#!/bin/sh
+if [ "$3" = inbox-wait ]; then touch claimed; fi
+printf '{"surface_id":"%s","workspace_id":"%s"}' "$CMUX_SURFACE_ID" "$CMUX_WORKSPACE_ID"
+''')
+            cli.chmod(0o755)
+            (root / 'run.mts').write_text('''
+import bridge from './bridge.ts';
+for (const mode of ['print','rpc','json','tui']) {
+  const handlers = new Map();
+  if (mode === 'tui') process.env.CMUX_PI_INBOX_SURFACE = process.env.CMUX_SURFACE_ID;
+  const ctx = {mode, hasUI: true, cwd: process.cwd(), sessionManager:{getSessionId:()=>mode},
+    ui: {confirm(){}, select(){}, input(){}}};
+  bridge({on(name, fn){handlers.set(name, fn);},sendMessage(){throw Error('unexpected delivery');}});
+  await handlers.get('session_start')({},ctx);
+  await handlers.get('session_shutdown')({reason:'quit'},ctx);
+}
+''')
+            env = dict(PATH=os.environ['PATH'], HOME=str(root), CMUX_PI_CMUX_BIN=str(cli),
+                       CMUX_SURFACE_ID=str(uuid.uuid4()), CMUX_WORKSPACE_ID=str(uuid.uuid4()),
+                       CMUX_SOCKET_PATH=str(root / 'cmux.sock'), CMUX_DEBUG_LOG=str(root / 'diagnostics'))
+            result = subprocess.run([shutil.which('bun') or 'node', str(root / 'run.mts')], cwd=root,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / 'claimed').exists())
+
     def test_custom_message_runs_and_continuations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
