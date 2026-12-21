@@ -496,10 +496,11 @@ const {createInterface} = require('node:readline');
   const file = process.argv[3];
   copyFileSync(file, file + '.mjs');
   const events = {}, messages = [], ctx = {hasUI:true, isIdle:()=>!busy};
-  let busy = false, tool, pending;
+  const tools = {};
+  let busy = false, pending;
   await (await import(file + '.mjs')).default({
     on: (name, f) => events[name] = f,
-    registerTool: t => tool = t,
+    registerTool: t => tools[t.name] = t,
     sendMessage: (msg, opts) => messages.push([msg, opts]),
   });
   await events.session_start({},ctx);
@@ -518,7 +519,12 @@ const {createInterface} = require('node:readline');
       await (events.agent_settled || events.agent_end)({messages:[message]},ctx);
       busy = false;
     }
-    if (cmd === 'reply') pending = tool.execute('call',{id:'m1',body:'private reply'});
+    if (cmd === 'reply') pending = tools.cmux_reply.execute('call',{id:'m1',body:'private reply'});
+    if (cmd === 'tools') {console.log(JSON.stringify(Object.keys(tools))); continue;}
+    if (cmd.startsWith('peer ')) {
+      pending = tools.cmux_message.execute('call',{pane:cmd.slice(5),body:'private peer'}).then(()=>true,()=>false);
+    }
+    if (cmd === 'peer-result') { console.log(JSON.stringify(await pending)); continue; }
     if (cmd === 'ack') await pending;
     console.log(JSON.stringify(messages));
   }
@@ -585,6 +591,23 @@ const {createInterface} = require('node:readline');
                 exchange(receipt='m1')
                 step('ack')
                 self.assertNotIn('reply', exchange())
+                self.assertIn('cmux_message', step('tools'))
+                tmux('set-option', '-pt', sibling, '@cmux_agent_owner', REPLACEMENT_OWNER)
+                token = '83A4EBF3-2CA9-45EC-BEA3-BE739EC1F649'
+                for invalid in [sibling, pane, 'workspace:2', '%1; display-message bad']:
+                    step('peer ' + invalid)
+                    self.assertFalse(step('peer-result'))
+                    exchange(peerToken=token)
+                step('peer ' + sibling)
+                outbound = dict(id=token, pane=sibling, owner=REPLACEMENT_OWNER, body='private peer')
+                self.assertEqual(exchange(peerToken=token)['peer'], outbound)
+                self.assertEqual(exchange(peerToken=token)['peer'], outbound)
+                self.assertNotIn('peer', exchange(receipt=token))
+                self.assertTrue(step('peer-result'))
+                exchange(peerToken=token)
+                step('peer ' + sibling)
+                exchange(peerToken='017803CE-B048-45CA-9F2B-A53BEFCD362E')
+                self.assertFalse(step('peer-result'))
                 options = tmux('show-options', '-pt', pane)
                 self.assertNotIn('private', options)
                 self.assertNotIn('final answer', options)

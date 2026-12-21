@@ -50,6 +50,30 @@ struct AgentMessageStoreTests {
         #expect(reply.inReplyTo == first.id)
     }
 
+    @Test("A replacement agent cannot claim a message pinned to a previous peer")
+    func pinnedDeliverySurvivesJournalReplay() throws {
+        let file = temporaryFileURL()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let first = AgentMessageStore(fileURL: file)
+        var pinned = draft()
+        pinned.senderInstance = UUID()
+        pinned.recipientInstance = UUID()
+        let stale = try first.append(pinned)
+        let store = AgentMessageStore(fileURL: file)
+        #expect(store.message(id: stale.id)?.senderInstance == pinned.senderInstance)
+        #expect(store.claimQueued(recipientSurfaceId: "surface-b", via: "other").isEmpty)
+        _ = store.poll(recipientSurfaceId: "surface-b", pollerKey: "next", register: true)
+        #expect(store.deferredMessages(recipientSurfaceId: "surface-b", pollerKey: "next")?.messages.isEmpty == true)
+        let replacement = UUID()
+        pinned.recipientInstance = replacement
+        let live = try store.append(pinned)
+        let lease = try #require(store.deferredMessages(recipientSurfaceId: "surface-b", pollerKey: "next",
+                                                        limit: 1, recipientInstance: replacement))
+        #expect(lease.messages.map(\.id) == [live.id])
+        #expect(store.message(id: stale.id)?.state == .failed)
+        #expect(AgentMessageStore(fileURL: file).message(id: stale.id)?.failureReason == "recipient_replaced")
+    }
+
     @Test("Claiming delivers queued messages oldest first, once")
     func claimDeliversOnce() throws {
         let store = AgentMessageStore(fileURL: nil)

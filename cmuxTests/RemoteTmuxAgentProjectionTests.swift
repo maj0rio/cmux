@@ -155,6 +155,87 @@ import Testing
         #expect(controller.agentMessageResolveRecipient(surface.uuidString) == nil)
     }
 
+    @Test(.exclusiveAppContext) func piPeersCannotAddressAnUnreadyOrReplacedOwnerOrReplayASend() async throws {
+        let manager = TabManager(autoWelcomeIfNeeded: false, createInitialWorkspace: false)
+        let workspace = manager.addWorkspace(select: false, autoWelcomeIfNeeded: false)
+        workspace.isRemoteTmuxMirror = true
+        let connection = RemoteTmuxControlConnection(host: RemoteTmuxHost(destination: "peers.test"), sessionName: "work")
+        connection.handle(.enter)
+        let layout = RemoteTmuxLayoutNode(width: 81, height: 24, x: 0, y: 0, content: .horizontal([
+            .init(width: 40, height: 24, x: 0, y: 0, content: .pane(7)),
+            .init(width: 40, height: 24, x: 41, y: 0, content: .pane(8))
+        ]))
+        connection.windowsByID[1] = RemoteTmuxWindow(id: 1, width: 81, height: 24, layout: layout)
+        connection.windowOrder = [1]
+        connection.publishedWindowIdByPane = [7: 1, 8: 1]
+        let mirror = RemoteTmuxSessionMirror(host: connection.host, sessionName: "work", seededSessionId: 3,
+                                             connection: connection, tabManager: manager, workspace: workspace)
+        defer {
+            mirror.detachObserver()
+            workspace.teardownAllPanels()
+        }
+        let owner = String(repeating: "a", count: 32)
+        let sibling = String(repeating: "b", count: 32)
+        let attempts = PeerAttempts()
+        mirror.piExchange = { _, request in await attempts.exchange(request, sibling: sibling) }
+        func publish(_ pane: Int, _ owner: String) {
+            connection.handle(.subscriptionChanged(name: "cmux_agent_\(pane)",
+                value: #"{"agent":"pi","state":"idle"}"# + "|\(owner)|\(owner):1"))
+        }
+        publish(7, owner)
+        let sender = try #require(mirror.piBridges[7])
+        await sender.waitForExchange()
+        let store = AgentMessageCenter.store
+        let id = sender.surface.uuidString
+        func send(_ pane: String, _ owner: String) async {
+            await attempts.choose(pane, owner)
+            sender.invalidate()
+            await sender.waitForExchange()
+        }
+        await send("%8", sibling)
+        publish(8, sibling)
+        let target = try #require(mirror.piBridges[8])
+        await target.waitForExchange()
+        await send("%8", owner)
+        await send("%7", owner)
+        await send("%99", sibling)
+        await send(target.surface.uuidString, sibling)
+        #expect(store.messages(surfaceId: id).isEmpty)
+        await send("%8", sibling)
+        target.invalidate()
+        await target.waitForExchange()
+        let messages = store.messages(surfaceId: id)
+        #expect(messages.count == 1)
+        #expect(messages.first?.recipientSurfaceId == target.surface.uuidString)
+        #expect(messages.first?.deliveredVia == "pi.ssh-tmux")
+        publish(8, String(repeating: "c", count: 32))
+        await mirror.piBridges[8]?.waitForExchange()
+        await send("%8", sibling)
+        #expect(store.messages(surfaceId: id).count == 1)
+    }
+
+    private actor PeerAttempts {
+        var destination: (String, String)?
+        var previous: RemoteTmuxPiBridge.Snapshot.Peer?
+        func choose(_ pane: String, _ owner: String) { destination = (pane, owner) }
+        func exchange(_ request: RemoteTmuxPiBridge.Request, sibling: String) -> RemoteTmuxPiBridge.Snapshot {
+            var peer: RemoteTmuxPiBridge.Snapshot.Peer?
+            if request.pane == "%7" {
+                if let (pane, owner) = destination, let token = request.peerToken {
+                    peer = .init(id: token, pane: pane, owner: owner, body: "question")
+                    destination = nil
+                    previous = peer
+                } else {
+                    // A lost receipt leaves the old request in the next response.
+                    peer = previous
+                    previous = nil
+                }
+            }
+            return .init(owner: request.owner, turn: 0, completed: false, prompt: nil, answer: nil,
+                         title: nil, accepted: request.message?.id, reply: nil, peer: peer)
+        }
+    }
+
     @Test func workspaceStatusUsesMostUrgentPaneAcrossPanels() throws {
         let manager = TabManager()
         let workspace = manager.addWorkspace(select: false, autoWelcomeIfNeeded: false)
