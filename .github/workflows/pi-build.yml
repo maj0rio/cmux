@@ -17,14 +17,63 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: a7b067e328d1574f2a89f2acc255194b837fa6ee
+          ref: 409c6242728964a5a141b10b2de307331258e455
           submodules: recursive
           persist-credentials: false
       - name: Select Xcode 26
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = a7b067e328d1574f2a89f2acc255194b837fa6ee
+          test "$(git rev-parse HEAD)" = 409c6242728964a5a141b10b2de307331258e455
           CMUX_CI_MAX_MACOS_SDK_MAJOR=26 ./scripts/select-ci-xcode.sh
+      - name: Apply the verified SSH paste fix from simjak (manaflow-ai/cmux#21689)
+        run: |
+          set -euo pipefail
+          # simjak, https://github.com/manaflow-ai/cmux/pull/21689/commits/c4a1a05ce6c8d9259b124a82cbb88d9801139abb
+          file=Sources/TerminalSSHSessionDetector.swift
+          echo "c7759408d252662786804ad6eea1ade147f7b528e4fd68bba4eeed5f0ed9bf1f  $file" | shasum -a 256 -c -
+          git apply --include="$file" - <<'PATCH'
+          --- a/Sources/TerminalSSHSessionDetector.swift
+          +++ b/Sources/TerminalSSHSessionDetector.swift
+          @@ -447,22 +447,30 @@ struct DetectedSSHSession: Equatable, Sendable {
+                   }
+                   defer { operation?.clearCancellationHandler() }
+
+          -        let exitSignal = DispatchSemaphore(value: 0)
+          -        DispatchQueue.global(qos: .userInitiated).async {
+          -            process.waitUntilExit()
+          -            exitSignal.signal()
+          +        // Poll on this thread. A waitUntilExit() queued on a global queue needs a free
+          +        // pool thread just to see the exit; when the pool is busy it never starts, and a
+          +        // step that already exited is reported as timed out (#21551).
+          +        func waitForExit(timeout: TimeInterval) -> DispatchTimeoutResult {
+          +            let deadline = DispatchTime.now() + timeout
+          +            while process.isRunning {
+          +                if DispatchTime.now() >= deadline {
+          +                    return .timedOut
+          +                }
+          +                usleep(5_000)
+          +            }
+          +            return .success
+                   }
+
+                   func terminateProcessAndWait() {
+                       process.terminate()
+          -            _ = exitSignal.wait(timeout: .now() + 1)
+          +            _ = waitForExit(timeout: 1)
+                       if process.isRunning {
+                           _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                           process.waitUntilExit()
+                       }
+                   }
+
+          -        if exitSignal.wait(timeout: .now() + timeout) == .timedOut {
+          +        if waitForExit(timeout: timeout) == .timedOut {
+                       if operation?.isCancelled == true {
+                           terminateProcessAndWait()
+                           throw TerminalImageTransferExecutionError.cancelled
+          PATCH
+          echo "cfddf3f48d7135bd20b8e8b85c45bba99b825fc57b8940b1a8c3ac477c6b8b0d  $file" | shasum -a 256 -c -
+          test "$(git diff --name-only)" = "$file"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: "1.3.14"
@@ -78,7 +127,7 @@ jobs:
           shasum -a 256 cmux-pitmux.zip | tee SHA256SUMS
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: cmux-pitmux-a7b067e3
+          name: cmux-pitmux-409c6242-paste-c4a1a05c
           path: ${{ runner.temp }}/output/
           if-no-files-found: error
           compression-level: 0
