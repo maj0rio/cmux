@@ -485,6 +485,121 @@ await emit('session_shutdown');
         return [call[7] for call in self._tmux_calls()
                 if call[2:7] == ["set-option", "-p", "-t", "%7", "@cmux_agent"]]
 
+    @unittest.skipUnless(shutil.which('tmux') and shutil.which('node'), 'requires tmux and node')
+    def test_pi_private_inbox_preview_and_reply_are_pane_and_owner_scoped(self):
+        shim = self._installed_pi()
+        helper = shim.parent.parent / 'agent.py'
+        self._write_executable(self.bin / 'pi', '''#!/usr/bin/env node
+const {copyFileSync} = require('node:fs');
+const {createInterface} = require('node:readline');
+(async () => {
+  const file = process.argv[3];
+  copyFileSync(file, file + '.mjs');
+  const events = {}, messages = [], ctx = {hasUI:true, isIdle:()=>!busy};
+  let busy = false, tool, pending;
+  await (await import(file + '.mjs')).default({
+    on: (name, f) => events[name] = f,
+    registerTool: t => tool = t,
+    sendMessage: (msg, opts) => messages.push([msg, opts]),
+  });
+  await events.session_start({},ctx);
+  console.log('ready');
+  for await (const cmd of createInterface({input:process.stdin})) {
+    if (cmd === 'stop') break;
+    if (cmd === 'start') {
+      busy = true;
+      await events.before_agent_start?.({messageType:'user',prompt:'private prompt'},ctx);
+      await events.agent_start({},ctx);
+    }
+    if (cmd === 'end') {
+      const message = {role:'assistant',content:[{type:'thinking',thinking:'secret'},
+        {type:'text',text:'final answer'}],stopReason:'stop'};
+      await events.message_end?.({message},ctx);
+      await (events.agent_settled || events.agent_end)({messages:[message]},ctx);
+      busy = false;
+    }
+    if (cmd === 'reply') pending = tool.execute('call',{id:'m1',body:'private reply'});
+    if (cmd === 'ack') await pending;
+    console.log(JSON.stringify(messages));
+  }
+  await events.session_shutdown({},ctx);
+})();
+''')
+        name = 'cmux-pi-' + os.urandom(8).hex()
+        env = dict(PATH=os.environ['PATH'], HOME=str(self.root / 'home'), TERM='xterm')
+        def tmux(*args):
+            return subprocess.check_output(['tmux', '-L', name, '-f', '/dev/null', *args], env=env,
+                                           text=True, timeout=5).strip()
+        pane, path = tmux('new-session', '-dP', '-F', '#{pane_id} #{socket_path}', '/bin/sleep', '60').split(' ', 1)
+        self.addCleanup(tmux, 'kill-server')
+        sibling = tmux('split-window', '-dP', '-F', '#{pane_id}', '-t', pane, '/bin/sleep', '60')
+        # Put the mock Pi ahead of PATH but use real tmux for the launch and the exchange.
+        (self.bin / 'tmux').unlink()
+        launch = dict(env, TMUX=path+',123,0', TMUX_PANE=pane, PATH=str(self.bin)+':'+env['PATH'])
+        with subprocess.Popen([shim], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=launch, text=True) as proc:
+            def read():
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'extension did not respond')
+                return proc.stdout.readline().strip()
+            def step(command):
+                proc.stdin.write(command+'\n')
+                proc.stdin.flush()
+                return json.loads(read())
+            try:
+                self.assertEqual(read(), 'ready')
+                owner = tmux('show-options', '-pvt', pane, '@cmux_agent_owner')
+                self.assertRegex(owner, '^[a-f0-9]{32}$')
+                def exchange(reject=False, **kwargs):
+                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False}, **kwargs)
+                    result = subprocess.run([sys.executable, helper, '--pi-exchange', name], env=env,
+                                            input=json.dumps(request), text=True, capture_output=True, timeout=6)
+                    if reject:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, '')
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(result.stdout, 'No Pi inbox handshake from the remote helper')
+                        return json.loads(result.stdout)
+                self.assertEqual(exchange()['owner'], owner)
+                msg = dict(id='m1', text='private agent body', replyable=True)
+                exchange(True, pane=sibling, message=msg)
+                exchange(True, session='$999', message=msg)
+                exchange(True, owner=REPLACEMENT_OWNER, message=msg)
+                exchange(True, message=dict(msg, text='x'*70000))
+                for _ in range(2):
+                    self.assertEqual(exchange(message=msg)['accepted'], 'm1')
+                messages = step('start')
+                self.assertEqual(len(messages), 1)
+                self.assertEqual(messages[0][0]['content'], msg['text'])
+                self.assertTrue(messages[0][1]['triggerTurn'])
+                active = exchange(message=dict(msg,id='m2'))
+                self.assertEqual(active['prompt'], 'private prompt')
+                self.assertFalse(active['completed'])
+                self.assertEqual(step('end')[1][1]['deliverAs'], 'followUp')
+                final = exchange()
+                self.assertEqual(final['answer'], 'final answer')
+                self.assertTrue(final['completed'])
+                self.assertNotIn('secret', json.dumps(final))
+                step('reply')
+                self.assertEqual(exchange()['reply'], {'id':'m1', 'body':'private reply'})
+                exchange(receipt='m1')
+                step('ack')
+                self.assertNotIn('reply', exchange())
+                options = tmux('show-options', '-pt', pane)
+                self.assertNotIn('private', options)
+                self.assertNotIn('final answer', options)
+                self.assertIn('@cmux_pi_event', options)
+                tmux('set-option', '-pt', pane, '@cmux_agent_owner', REPLACEMENT_OWNER)
+                exchange(True, message=dict(msg,id='m3'))
+                self.assertEqual(len(step('check')), 2)
+            finally:
+                proc.stdin.close()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        self.assertEqual(proc.returncode, 0)
+
     def test_management_commands_pass_through(self):
         module_source = HELPER.read_text()
         namespace = {"__name__": "cmux_tmux_agent_test"}

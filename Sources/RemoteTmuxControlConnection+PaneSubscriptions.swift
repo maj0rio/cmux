@@ -130,7 +130,7 @@ extension RemoteTmuxControlConnection {
 
     /// The exact `refresh-client -B` line for a pane's hook-published agent status.
     static func paneAgentSubscriptionCommand(paneId: Int) -> String {
-        "refresh-client -B \"\(agentSubscriptionPrefix)\(paneId):%\(paneId):#{@cmux_agent}\""
+        "refresh-client -B \"\(agentSubscriptionPrefix)\(paneId):%\(paneId):\(RemoteTmuxAgentStatus.subscriptionFormat)\""
     }
 
     /// Subscribes to the pane user option written by remote Claude/Codex hooks.
@@ -269,7 +269,7 @@ extension RemoteTmuxControlConnection {
                 + " -B \"\(Self.cwdSubscriptionPrefix)\(paneId):%\(paneId):#{pane_current_path}\""
                 + " -B \"\(Self.headerSubscriptionPrefix)\(paneId):%\(paneId):#{T:pane-border-format}\""
                 + " -B \"\(Self.paneTitleSubscriptionPrefix)\(paneId):%\(paneId):\(Self.paneTitleMetadataFormat)\""
-                + " -B \"\(Self.agentSubscriptionPrefix)\(paneId):%\(paneId):#{@cmux_agent}\""
+                + " -B \"\(Self.agentSubscriptionPrefix)\(paneId):%\(paneId):\(RemoteTmuxAgentStatus.subscriptionFormat)\""
         )
     }
 

@@ -17,6 +17,17 @@ enum AgentMessageCenter {
             isEnabled: { AgentMessageCenter.isEnabled() },
             onChange: { change in
                 let message = change.message
+                if change.state == .queued,
+                   let workspaceID = message.recipientWorkspaceId.flatMap(UUID.init(uuidString:)),
+                   let surfaceID = UUID(uuidString: message.recipientSurfaceId) {
+                    // No content on the notification edge. The owning pane must
+                    // claim a live, enabled journal lease before SSH delivery.
+                    Task { @MainActor in
+                        let manager = AppDelegate.shared?.tabManagerFor(tabId: workspaceID)
+                        let mirror = manager?.workspacesById[workspaceID]?.remoteTmuxSessionMirror
+                        mirror?.piBridge(for: surfaceID)?.invalidate()
+                    }
+                }
                 CmuxEventBus.shared.publish(
                     name: "agent.message.\(change.state.rawValue)",
                     category: "agent",

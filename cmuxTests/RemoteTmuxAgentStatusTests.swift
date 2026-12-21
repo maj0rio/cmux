@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 #if canImport(cmux_DEV)
@@ -15,6 +16,21 @@ import Testing
         let status = RemoteTmuxAgentStatus.parse("{\"agent\":\"\(agent)\",\"state\":\"\(state)\"}")
         #expect(status?.agent.rawValue == agent)
         #expect(status?.state.rawValue == state)
+    }
+
+    @Test func onlyMatchingPiOwnerPublishesAnInbox() throws {
+        let status = #"{"agent":"pi","state":"idle"}"#
+        let owner = String(repeating: "a", count: 32)
+        let live = try #require(RemoteTmuxAgentStatus.parse("\(status)|\(owner)|\(owner):12"))
+        #expect(live.agent == .pi)
+        #expect(live.piEvent?.owner == owner)
+        #expect(live.piEvent?.revision == 12)
+        for wire in [status, "\(status)||", "\(status)|\(owner)|\(owner):xyz",
+                     "\(status)|\(owner)|\(String(repeating: "b", count: 32)):1",
+                     "\(status)|bad|bad:2", "\(status.replacingOccurrences(of: "pi", with: "codex"))|\(owner)|\(owner):2"] {
+            let parsed = try #require(RemoteTmuxAgentStatus.parse(wire))
+            #expect(parsed.piEvent == nil)
+        }
     }
 
     @Test(arguments: ["working", "idle"])

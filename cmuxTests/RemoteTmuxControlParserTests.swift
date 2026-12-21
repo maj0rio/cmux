@@ -534,7 +534,7 @@ import Testing
     @Test @MainActor func agentSubscribeCommandKeepsFormatQuoted() {
         #expect(
             RemoteTmuxControlConnection.paneAgentSubscriptionCommand(paneId: 12)
-                == "refresh-client -B \"cmux_agent_12:%12:#{@cmux_agent}\""
+                == "refresh-client -B \"cmux_agent_12:%12:#{@cmux_agent}|#{@cmux_agent_owner}|#{@cmux_pi_event}\""
         )
     }
 

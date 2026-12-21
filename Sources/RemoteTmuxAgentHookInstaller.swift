@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Builds an in-band install for pane-bound agent launchers. The remote helper
@@ -12,6 +13,14 @@ struct RemoteTmuxAgentHookInstaller {
             .map(RemoteTmuxHost.shellSingleQuoted).joined(separator: " ")
         return "run-shell -b -t \(RemoteTmuxHost.shellSingleQuoted(sessionTarget)) \(RemoteTmuxHost.shellSingleQuoted(shell))"
     }
+
+    // Select exactly the installed helper built from this bundle. No path,
+    // command or script comes from the remote subscription or inbox contents.
+    static let piExchangeCommand: String? = {
+        guard let bundledPayload else { return nil }
+        let version = SHA256.hash(data: bundledPayload).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "import os,runpy;runpy.run_path(os.path.expanduser('~/.local/share/cmux/tmux-agent/\(version)/agent.py'),run_name='__main__')"
+    }()
 
     private static let bundledPayload: Data? = {
         guard let url = Bundle.main.url(forResource: "cmux-tmux-agent", withExtension: "py", subdirectory: "bin") else {
