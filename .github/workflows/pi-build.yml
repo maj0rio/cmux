@@ -8,7 +8,7 @@ jobs:
   build:
     if: github.repository == 'maj0rio/cmux'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       CMUX_DEV_BACKEND_MODE: local
       CMUX_SKIP_ZIG_BUILD: "1"
@@ -53,6 +53,18 @@ jobs:
       - name: Build isolated Pi preview
         run: |
           set -euo pipefail
+          (
+            log=/tmp/cmux-reload-pitmux.log
+            while sleep 60; do
+              if test -s "$log"; then
+                wc -l "$log"
+                df -h . | tail -1
+                tail -n 100 "$log" | awk '/^(==|SwiftCompile |SwiftDriver |CompileSwift |CompileC |Ld |PhaseScriptExecution | *Compiling | *Building | *Finished |.*: error:)/ {print substr($0,1,190)}' | tail -3
+              fi
+            done
+          ) &
+          progress_pid=$!
+          trap 'kill "$progress_pid" || true' EXIT
           ./scripts/reload.sh --tag pitmux --swift-frontend-workaround --no-global-cli-links \
             --derived-data "$RUNNER_TEMP/cmux-build" 2>&1 | tee "$RUNNER_TEMP/reload.log"
           app="$(awk '/^App path:/{getline; sub(/^  /,""); print; exit}' "$RUNNER_TEMP/reload.log")"
