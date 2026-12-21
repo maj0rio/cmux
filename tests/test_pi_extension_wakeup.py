@@ -72,13 +72,14 @@ if args[:3] == ['hooks', 'pi', 'session-start']:
 if args == ['hooks', 'pi', 'inbox-wait']:
     with open('waits', 'a') as f:
         f.write(json.dumps(params)+'\n')
-    n = len(Path('waits').read_text().splitlines())
+    n = len(Path('waits').read_text().splitlines()) - 1
     if n > 2:
         sys.exit(0)  # superseded poller
-    # Lost ACK followed by redelivery in a batch with a new message.
+    # Lease 0 is aborted before Pi consumes it. Lease 1 loses its ACK, then
+    # the store redelivers that message in a batch with a fresh one.
     result = {'surface_id': os.environ['CMUX_SURFACE_ID'], 'lease_id': 'lease'+str(n),
               'messages': [{'id': str(i), 'text': f'Reply with: cmux agent message --reply-to {i} "<text>"\nbody-{i}'}
-                           for i in range(1, n+1)]}
+                           for i in range(1, max(1, n)+1)]}
 if args[:1] == ['rpc']:
     rpc = json.loads(args[2])
     if args[1] == 'agent.message.ack':
@@ -95,8 +96,8 @@ import assert from 'node:assert/strict';
 import {existsSync, readFileSync, watch} from 'node:fs';
 import bridge from './bridge.ts';
 const handlers = new Map(), delivered = [];
-let busy = false;
-const ctx = {cwd: process.cwd(), mode: 'tui', hasUI: true, isIdle: () => !busy,
+let busy = false, aborted = false;
+const ctx = {cwd: process.cwd(), mode: 'tui', hasUI: true, isIdle: () => !busy, hasPendingMessages: () => false,
   ui: {confirm(){}, select(){}, input(){}, setEditorText(){throw Error('touched draft');}},
   sessionManager: {getSessionId: () => 'receiver'}};
 const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
@@ -113,6 +114,13 @@ bridge({on(name, fn) {handlers.set(name, fn);}, sendMessage(message, options) {
   assert.equal(message.display, true);
   assert.equal(message.customType, 'cmux-agent-message');
   assert.ok(!existsSync('read'));
+  if (!aborted) {
+    aborted = true;
+    emit('agent_start');
+    emit('agent_end', {messages: []});
+    emit('agent_settled', {aborted:true});
+    return;
+  }
   delivered.push(message.content);
   if (!busy) {busy = true; emit('agent_start');}
   emit('message_start', {message: {...message, role:'custom'}});
@@ -153,11 +161,14 @@ assert.doesNotMatch(delivered[1], /body-1/);
             (root / 'bridge.ts').write_text(extension_source())
             cli = root / 'cmux'
             cli.write_text('''#!/bin/sh
+cat >/dev/null
 if [ "$3" = inbox-wait ]; then touch claimed; fi
+if [ "$1" = report_pwd ]; then touch ready; fi
 printf '{"surface_id":"%s","workspace_id":"%s"}' "$CMUX_SURFACE_ID" "$CMUX_WORKSPACE_ID"
 ''')
             cli.chmod(0o755)
             (root / 'run.mts').write_text('''
+import {existsSync, unlinkSync, watch} from 'node:fs';
 import bridge from './bridge.ts';
 for (const mode of ['print','rpc','json','tui']) {
   const handlers = new Map();
@@ -165,8 +176,18 @@ for (const mode of ['print','rpc','json','tui']) {
   const ctx = {mode, hasUI: true, cwd: process.cwd(), sessionManager:{getSessionId:()=>mode},
     ui: {confirm(){}, select(){}, input(){}}};
   bridge({on(name, fn){handlers.set(name, fn);},sendMessage(){throw Error('unexpected delivery');}});
+  // session_start is nonblocking. Wait for the subsequent metadata hook so
+  // shutdown cannot make this test pass by cancelling startup itself.
+  const ready = new Promise(resolve => {
+    const watcher = watch('.', () => {
+      if (!existsSync('ready')) return;
+      watcher.close(); resolve();
+    });
+  });
   await handlers.get('session_start')({},ctx);
+  await ready;
   await handlers.get('session_shutdown')({reason:'quit'},ctx);
+  unlinkSync('ready');
 }
 ''')
             env = dict(PATH=os.environ['PATH'], HOME=str(root), CMUX_PI_CMUX_BIN=str(cli),
