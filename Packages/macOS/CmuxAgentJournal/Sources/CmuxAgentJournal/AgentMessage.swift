@@ -51,13 +51,17 @@ public struct AgentMessage: Codable, Sendable, Equatable, Identifiable {
     public let body: String
     public let createdAt: Date
     public let inReplyTo: String?
+    /// A peer-to-peer message must not follow the surface to a new agent.
+    /// These are app-generated instance IDs, not credentials or remote routes.
+    public let senderInstance: UUID?
+    public let recipientInstance: UUID?
     public internal(set) var state: AgentMessageDeliveryState
     public internal(set) var deliveredAt: Date?
     /// Which delivery path handed the message over, for example
     /// `claude.wake` or `codex.prompt-submit`.
     public internal(set) var deliveredVia: String?
     public internal(set) var readAt: Date?
-    /// Set when the message failed: an ``AgentMessageBlock/reason`` code.
+    /// An ``AgentMessageBlock/reason`` code or `recipient_replaced`.
     public internal(set) var failureReason: String?
 
     public init(
@@ -75,7 +79,9 @@ public struct AgentMessage: Codable, Sendable, Equatable, Identifiable {
         deliveredAt: Date? = nil,
         deliveredVia: String? = nil,
         readAt: Date? = nil,
-        failureReason: String? = nil
+        failureReason: String? = nil,
+        senderInstance: UUID? = nil,
+        recipientInstance: UUID? = nil
     ) {
         self.id = id
         self.threadId = threadId
@@ -92,6 +98,8 @@ public struct AgentMessage: Codable, Sendable, Equatable, Identifiable {
         self.deliveredVia = deliveredVia
         self.readAt = readAt
         self.failureReason = failureReason
+        self.senderInstance = senderInstance
+        self.recipientInstance = recipientInstance
     }
 }
 
@@ -105,6 +113,8 @@ public struct AgentMessageDraft: Sendable, Equatable {
     public var body: String
     public var threadId: String?
     public var inReplyTo: String?
+    public var senderInstance: UUID?
+    public var recipientInstance: UUID?
 
     public init(
         senderName: String,

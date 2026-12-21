@@ -19,6 +19,7 @@ final class RemoteTmuxPiBridge {
         let naming: Bool
         let message: Delivery?
         let receipt: String?
+        let peerToken: String?
     }
 
     struct Snapshot: Decodable, Sendable {
@@ -34,6 +35,13 @@ final class RemoteTmuxPiBridge {
         let title: String?
         let accepted: String?
         let reply: Reply?
+        struct Peer: Decodable, Sendable {
+            let id: String
+            let pane: String
+            let owner: String
+            let body: String
+        }
+        var peer: Peer? = nil
 
         static func parse(_ wire: String, owner: String) -> Self? {
             guard wire.utf8.count <= 131_072,
@@ -42,7 +50,12 @@ final class RemoteTmuxPiBridge {
                   (value.prompt?.utf8.count ?? 0) <= 2048,
                   (value.answer?.utf8.count ?? 0) <= 2048,
                   (value.title?.count ?? 0) <= 80,
-                  (value.reply?.body.utf8.count ?? 0) <= AgentMessageDraft.maximumBodyBytes else { return nil }
+                  (value.reply?.body.utf8.count ?? 0) <= AgentMessageDraft.maximumBodyBytes,
+                  (value.peer?.body.utf8.count ?? 0) <= AgentMessageDraft.maximumBodyBytes,
+                  (value.peer?.id.utf8.count ?? 0) <= 36,
+                  (value.peer?.owner.utf8.count ?? 0) <= 32,
+                  (value.peer?.pane.utf8.count ?? 0) <= 11,
+                  value.peer == nil || value.reply == nil else { return nil }
             return value
         }
     }
@@ -64,6 +77,8 @@ final class RemoteTmuxPiBridge {
     private var lastTitle: String?
     private var receipt: String?
     private var replyable: [String] = []
+    private let instance = UUID()
+    private var peerToken = UUID().uuidString
     private let poller = UUID().uuidString
     private(set) var ready = false
 
@@ -144,8 +159,9 @@ final class RemoteTmuxPiBridge {
         // The first exchange is a capability handshake, never a delivery.
         var lease: AgentMessageDeferredLease?
         if ready && AgentMessageCenter.isEnabled() {
-            lease = await Task.detached { [poller] in
-                store.deferredMessages(recipientSurfaceId: recipient, pollerKey: poller, limit: 1)
+            lease = await Task.detached { [poller, instance] in
+                store.deferredMessages(recipientSurfaceId: recipient, pollerKey: poller, limit: 1,
+                                       recipientInstance: instance)
             }.value
         }
         guard isCurrent else { return }
@@ -162,7 +178,9 @@ final class RemoteTmuxPiBridge {
             delivery = .init(id: message.id, text: text, replyable: message.senderSurfaceId != nil)
         }
         let request = Request(owner: owner, pane: "%\(pane)", session: "$\(session)",
-                              naming: shouldName(workspace), message: delivery, receipt: receipt)
+                              naming: shouldName(workspace), message: delivery, receipt: receipt,
+                              peerToken: store.block(recipientSurfaceId: recipient, recipientWorkspaceId: workspaceID) == nil
+                                  ? peerToken : nil)
         guard let snapshot = await exchange(mirror.host, request), isCurrent, snapshot.owner == owner else {
             // No receipt, no claim. The journal's bounded lease expires even if
             // this mirror was detached mid-exchange. Pi deduplicates by ID.
@@ -202,30 +220,68 @@ final class RemoteTmuxPiBridge {
             }
         }
         guard isCurrent else { return }
-        if let reply = snapshot.reply {
+        if let peer = snapshot.peer {
+            guard peer.id == request.peerToken, peer.id == peerToken else { return }
+            // Exactly one attempt per issued token, even if an SSH receipt gets
+            // lost. A new bridge has a fresh token and cannot replay this send.
+            peerToken = UUID().uuidString
+            receipt = nil
+            pending = true
+            guard let number = Int(peer.pane.dropFirst()), number >= 0, peer.pane == "%\(number)",
+                  let target = mirror.piBridges[number], target.owner == peer.owner else { return }
+            if await sendPeer(to: target, body: peer.body, store: store, workspace: workspace) {
+                receipt = peer.id
+            }
+        } else if let reply = snapshot.reply {
             await accept(reply, store: store, workspace: workspace)
         } else {
             receipt = nil
         }
     }
 
-    /// The peer cannot pick a target, sender identity, thread or command. A
+    /// Resolve both endpoints from the same live mirror. No global terminal
+    /// lookup, fallback to focus, or remote-supplied cmux surface IDs.
+    private func sendPeer(to target: RemoteTmuxPiBridge, body: String, store: AgentMessageStore,
+                          workspace: Workspace, replyingTo: String? = nil) async -> Bool {
+        let workspaceID = workspace.id.uuidString
+        guard let mirror, mirror.workspace === workspace, target.mirror === mirror,
+              isCurrent, ready, target.isCurrent, target.ready, target.session == session,
+              target.surface != surface, target.owner != owner,
+              store.block(recipientSurfaceId: surface.uuidString, recipientWorkspaceId: workspaceID) == nil
+        else { return false }
+        var draft = AgentMessageDraft(senderName: "Pi (ssh-tmux %\(pane))", senderSurfaceId: surface.uuidString,
+                                      senderWorkspaceId: workspaceID, recipientSurfaceId: target.surface.uuidString,
+                                      recipientWorkspaceId: workspaceID, body: body, inReplyTo: replyingTo)
+        draft.senderInstance = instance
+        draft.recipientInstance = target.instance
+        // The journal's change handler wakes only the recipient bridge.
+        return await Task.detached { [draft] in (try? store.append(draft)) != nil }.value
+    }
+
+    /// The reply tool cannot pick a target, sender identity, thread or command. A
     /// one-shot reply is possible only for an acknowledged delivery to this
     /// exact pane owner, and only back to the original, still-live sender.
     private func accept(_ reply: Snapshot.Reply, store: AgentMessageStore, workspace: Workspace) async {
         guard let index = replyable.firstIndex(of: reply.id),
               let parent = store.message(id: reply.id), parent.recipientSurfaceId == surface.uuidString,
               parent.recipientWorkspaceId == workspace.id.uuidString,
-              let sender = parent.senderSurfaceId, UUID(uuidString: sender) != nil,
-              let target = TerminalController.shared.agentMessageResolveRecipient(sender),
-              target.surfaceId.uuidString == sender,
-              parent.senderWorkspaceId == nil || parent.senderWorkspaceId == target.workspaceId.uuidString,
-              target.surfaceId != surface else { return }
-        let draft = AgentMessageDraft(senderName: "Pi (ssh-tmux)", senderSurfaceId: surface.uuidString,
-                                      senderWorkspaceId: workspace.id.uuidString, recipientSurfaceId: sender,
-                                      recipientWorkspaceId: target.workspaceId.uuidString, body: reply.body,
-                                      inReplyTo: parent.id)
-        guard await Task.detached(operation: { (try? store.append(draft)) != nil }).value else { return }
+              let sender = parent.senderSurfaceId, let senderID = UUID(uuidString: sender) else { return }
+        if let expected = parent.senderInstance {
+            guard parent.recipientInstance == instance, parent.senderWorkspaceId == workspace.id.uuidString,
+                  let peer = mirror?.piBridge(for: senderID), peer.instance == expected,
+                  await sendPeer(to: peer, body: reply.body, store: store, workspace: workspace, replyingTo: parent.id)
+            else { return }
+        } else {
+            guard let target = TerminalController.shared.agentMessageResolveRecipient(sender),
+                  target.surfaceId.uuidString == sender,
+                  parent.senderWorkspaceId == nil || parent.senderWorkspaceId == target.workspaceId.uuidString,
+                  target.surfaceId != surface else { return }
+            let draft = AgentMessageDraft(senderName: "Pi (ssh-tmux)", senderSurfaceId: surface.uuidString,
+                                          senderWorkspaceId: workspace.id.uuidString, recipientSurfaceId: sender,
+                                          recipientWorkspaceId: target.workspaceId.uuidString, body: reply.body,
+                                          inReplyTo: parent.id)
+            guard await Task.detached(operation: { (try? store.append(draft)) != nil }).value else { return }
+        }
         replyable.remove(at: index)
         receipt = parent.id
         pending = true

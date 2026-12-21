@@ -39,7 +39,7 @@ import { mkdirSync, rmdirSync } from "node:fs";
 function piBridge(pi, route, signal) {
   const dir = `/tmp/cmux-pi-${route.owner}`;
   const seen = new Set(), replies = new Set();
-  let server, active = false, turn = 0, prompt, answer, title, pending, naming;
+  let server, active = false, turn = 0, prompt, answer, title, pending, naming, peerToken;
   let completed = false, namedTurn = 0, previousName = 0;
   const preview = (value) => typeof value === 'string'
     ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 512) : undefined;
@@ -74,14 +74,25 @@ function piBridge(pi, route, signal) {
   const finish = (ok) => {
     if (!pending) return;
     clearTimeout(pending.timer);
+    // Never let a delayed receipt resolve a different tool call after timeout.
+    if (pending.peer && peerToken === pending.peer.id) peerToken = undefined;
     const {resolve, reject} = pending;
     pending = undefined;
     if (ok) resolve({content:[{type:'text',text:'Sent'}], details:{}});
-    else reject(new Error('cmux reply not confirmed'));
+    else reject(new Error('cmux message not confirmed'));
   };
+  const enqueue = (outbound) => new Promise((resolve,reject) => {
+    pending = {...outbound,resolve,reject,timer:setTimeout(() => finish(false),25000)};
+    signal();
+  });
+  const validBody = body => typeof body === 'string' && body.trim() && Buffer.byteLength(body) <= 32768
+    && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(body);
   const handle = (request) => {
     if (!active || request.owner !== route.owner || request.pane !== route.pane || request.socket !== route.socket) return;
-    if (pending && request.receipt === pending.reply.id) finish(true);
+    peerToken = typeof request.peerToken === 'string' && /^[a-fA-F0-9-]{36}$/.test(request.peerToken)
+      ? request.peerToken : undefined;
+    if (pending && request.receipt === (pending.reply || pending.peer).id) finish(true);
+    if (pending?.peer && pending.peer.id !== peerToken) finish(false);
     const message = request.message;
     if (message) {
       const {id, text, replyable} = message;
@@ -98,7 +109,7 @@ function piBridge(pi, route, signal) {
     }
     if (request.naming === true) nameTurn();
     return {owner:route.owner, turn, prompt, answer:completed ? answer : undefined,
-      completed, title, accepted:message?.id, reply:pending?.reply};
+      completed, title, accepted:message?.id, reply:pending?.reply, peer:pending?.peer};
   };
   const listen = async () => {
     try { mkdirSync(dir, {mode:0o700}); } catch { return; }
@@ -147,13 +158,27 @@ function piBridge(pi, route, signal) {
     description:'Reply once to a received cmux agent message using its id. Only send the intended reply, never secrets.',
     parameters:{type:'object',properties:{id:{type:'string'},body:{type:'string'}},required:['id','body']},
     async execute(_, {id, body}) {
-      if (!active || pending || !replies.has(id) || typeof body !== 'string' || !body.trim()
-          || Buffer.byteLength(body) > 32768) throw new Error('Invalid cmux reply');
+      if (!active || pending || !replies.has(id) || !validBody(body)) throw new Error('Invalid cmux reply');
       replies.delete(id);
-      return new Promise((resolve,reject) => {
-        pending = {reply:{id,body},resolve,reject,timer:setTimeout(() => finish(false),25000)};
-        signal();
-      });
+      return enqueue({reply:{id,body}});
+    },
+  });
+  if (route.reply && pi.registerTool) pi.registerTool({
+    name:'cmux_message', label:'cmux',
+    description:'Start a conversation with another ready Pi in this cmux mirror. Use its tmux pane ID (%7, etc.), not a workspace or terminal ID. Use cmux_reply for replies. Never send secrets.',
+    parameters:{type:'object',properties:{pane:{type:'string'},body:{type:'string'}},required:['pane','body']},
+    async execute(_, {pane, body}) {
+      const id = peerToken;
+      if (!active || pending || !id || !validBody(body) || typeof pane !== 'string'
+          || !/^%(0|[1-9][0-9]{0,9})$/.test(pane) || pane === route.pane) throw new Error('Invalid cmux peer');
+      // Pin the owner at tool invocation, not when the Mac later polls us.
+      // This hint is never sufficient: the mirror checks its own live mapping.
+      const owner = await new Promise(resolve => execFile(route.tmux,
+        ['-S',route.socket,'show-options','-pvt',pane,'@cmux_agent_owner'],
+        {timeout:2000,maxBuffer:128}, (err,out) => resolve(err ? '' : out.trim())));
+      if (!active || pending || id !== peerToken || !/^[a-f0-9]{32}$/.test(owner) || owner === route.owner)
+        throw new Error('Unavailable cmux peer');
+      return enqueue({peer:{id,pane,owner,body}});
     },
   });
   return {
