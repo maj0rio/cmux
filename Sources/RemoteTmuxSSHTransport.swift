@@ -488,6 +488,12 @@ actor RemoteTmuxSSHTransport {
         process.standardError = errPipe
         let inputPipe = privateInput.map { _ in Pipe() }
         if let inputPipe {
+            // SSH can exit before reading stdin. Turn SIGPIPE into a write error
+            // on this descriptor only, before launching the child or writer.
+            guard fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+                let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                throw RemoteTmuxError.launchFailed(error.localizedDescription)
+            }
             process.standardInput = inputPipe
         } else {
             process.standardInput = FileHandle.nullDevice
