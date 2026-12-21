@@ -111,7 +111,7 @@ extension AgentMessageStore {
                       recipientSurfaceId: message.recipientSurfaceId,
                       recipientWorkspaceId: message.recipientWorkspaceId
                   ) else { continue }
-            failed.append(failLocked(id: id, block: block, at: at))
+            failed.append(failLocked(id: id, reason: block.reason, at: at))
         }
         lock.unlock()
         publish(failed, as: .failed)
@@ -120,13 +120,13 @@ extension AgentMessageStore {
 
     /// Moves one queued message to `failed`. Must hold `lock`; the caller
     /// publishes the change after unlocking.
-    func failLocked(id: String, block: AgentMessageBlock, at: Date) -> AgentMessage {
+    func failLocked(id: String, reason: String, at: Date) -> AgentMessage {
         guard var message = messagesById[id] else { preconditionFailure("unknown message \(id)") }
-        Self.apply(state: .failed, at: at, via: nil, reason: block.reason, to: &message)
+        Self.apply(state: .failed, at: at, via: nil, reason: reason, to: &message)
         messagesById[id] = message
         // Like other state records, best effort: a lost record replays the
         // message as queued, and the next sweep or claim fails it again.
-        if (try? appendRecord(Record(kind: .state, id: id, state: .failed, at: at, reason: block.reason))) != nil {
+        if (try? appendRecord(Record(kind: .state, id: id, state: .failed, at: at, reason: reason))) != nil {
             recordsSinceCompaction += 1
         }
         return message

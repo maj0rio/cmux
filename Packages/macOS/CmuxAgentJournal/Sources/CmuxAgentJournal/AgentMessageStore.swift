@@ -178,7 +178,9 @@ public final class AgentMessageStore: @unchecked Sendable {
                 recipientWorkspaceId: draft.recipientWorkspaceId,
                 body: draft.body,
                 createdAt: now(),
-                inReplyTo: draft.inReplyTo
+                inReplyTo: draft.inReplyTo,
+                senderInstance: draft.senderInstance,
+                recipientInstance: draft.recipientInstance
             )
             do {
                 try appendRecord(Record(kind: .message, message: message))
@@ -209,6 +211,7 @@ public final class AgentMessageStore: @unchecked Sendable {
             where: {
                 $0.recipientSurfaceId == recipientSurfaceId
                     && $0.state == .queued
+                    && $0.recipientInstance == nil
                     && !isDeferredMessageReserved($0.id)
             },
             to: .delivered,
@@ -331,7 +334,8 @@ public final class AgentMessageStore: @unchecked Sendable {
     public func deferredMessages(
         recipientSurfaceId: String,
         pollerKey: String,
-        limit: Int = 100
+        limit: Int = 100,
+        recipientInstance: UUID? = nil
     ) -> AgentMessageDeferredLease? {
         beforeDeliveryLockForTesting?()
         var failed: [AgentMessage] = []
@@ -349,7 +353,15 @@ public final class AgentMessageStore: @unchecked Sendable {
                   message.state == .queued,
                   !reserved.contains(id) else { continue }
             if let block = blockLocked(recipientSurfaceId: message.recipientSurfaceId, recipientWorkspaceId: message.recipientWorkspaceId) {
-                failed.append(failLocked(id: id, block: block, at: now()))
+                failed.append(failLocked(id: id, reason: block.reason, at: now()))
+                continue
+            }
+            if let expected = message.recipientInstance, expected != recipientInstance {
+                // An ordinary hook cannot take or invalidate a pinned delivery.
+                // Only a new peer on this surface supersedes its predecessor.
+                if recipientInstance != nil {
+                    failed.append(failLocked(id: id, reason: "recipient_replaced", at: now()))
+                }
                 continue
             }
             result.append(message)
@@ -417,7 +429,7 @@ public final class AgentMessageStore: @unchecked Sendable {
                 recipientSurfaceId: message.recipientSurfaceId,
                 recipientWorkspaceId: message.recipientWorkspaceId
             ) {
-                failed.append(failLocked(id: id, block: block, at: at))
+                failed.append(failLocked(id: id, reason: block.reason, at: at))
                 continue
             }
             Self.apply(state: state, at: at, via: via, reason: nil, to: &message)

@@ -177,7 +177,7 @@ import Testing
         let owner = String(repeating: "a", count: 32)
         let sibling = String(repeating: "b", count: 32)
         let attempts = PeerAttempts()
-        mirror.piExchange = { _, request in await attempts.exchange(request, sibling: sibling) }
+        mirror.piExchange = { _, request in await attempts.exchange(request) }
         func publish(_ pane: Int, _ owner: String) {
             connection.handle(.subscriptionChanged(name: "cmux_agent_\(pane)",
                 value: #"{"agent":"pi","state":"idle"}"# + "|\(owner)|\(owner):1"))
@@ -200,6 +200,9 @@ import Testing
         await send("%7", owner)
         await send("%99", sibling)
         await send(target.surface.uuidString, sibling)
+        _ = try store.setReceivingEnabled(false, scope: .surface, id: target.surface.uuidString)
+        await send("%8", sibling)
+        _ = try store.setReceivingEnabled(true, scope: .surface, id: target.surface.uuidString)
         #expect(store.messages(surfaceId: id).isEmpty)
         await send("%8", sibling)
         target.invalidate()
@@ -218,7 +221,7 @@ import Testing
         var destination: (String, String)?
         var previous: RemoteTmuxPiBridge.Snapshot.Peer?
         func choose(_ pane: String, _ owner: String) { destination = (pane, owner) }
-        func exchange(_ request: RemoteTmuxPiBridge.Request, sibling: String) -> RemoteTmuxPiBridge.Snapshot {
+        func exchange(_ request: RemoteTmuxPiBridge.Request) -> RemoteTmuxPiBridge.Snapshot {
             var peer: RemoteTmuxPiBridge.Snapshot.Peer?
             if request.pane == "%7" {
                 if let (pane, owner) = destination, let token = request.peerToken {
