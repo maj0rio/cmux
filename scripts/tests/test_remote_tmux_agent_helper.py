@@ -550,7 +550,7 @@ const {createInterface} = require('node:readline');
                 owner = tmux('show-options', '-pvt', pane, '@cmux_agent_owner')
                 self.assertRegex(owner, '^[a-f0-9]{32}$')
                 def exchange(reject=False, **kwargs):
-                    request = dict({'owner':owner,'pane':pane,'naming':False}, **kwargs)
+                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False}, **kwargs)
                     result = subprocess.run([sys.executable, helper, '--pi-exchange', name], env=env,
                                             input=json.dumps(request), text=True, capture_output=True, timeout=6)
                     if reject:
@@ -563,6 +563,7 @@ const {createInterface} = require('node:readline');
                 self.assertEqual(exchange()['owner'], owner)
                 msg = dict(id='m1', text='private agent body', replyable=True)
                 exchange(True, pane=sibling, message=msg)
+                exchange(True, session='$999', message=msg)
                 exchange(True, owner=REPLACEMENT_OWNER, message=msg)
                 exchange(True, message=dict(msg, text='x'*70000))
                 for _ in range(2):

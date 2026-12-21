@@ -159,6 +159,8 @@ final class RemoteTmuxSessionMirror: RemoteTmuxControlPaneMutationOwner {
     /// Per-window renderers, created from each window's first published layout.
     var windowMirrorByWindowId: [Int: RemoteTmuxWindowMirror] = [:]
     private let agentStatusProjector = RemoteTmuxAgentStatusProjector()
+    private(set) var piBridges: [Int: RemoteTmuxPiBridge] = [:]
+    var piExchange: RemoteTmuxPiBridge.Exchange = RemoteTmuxPiBridge.fetch
     private var pendingExplicitFocusWindowId: Int?
     private var observerToken: UUID?
     private var paneInputForwarder: RemoteTmuxPaneInputForwarder?
@@ -529,8 +531,45 @@ final class RemoteTmuxSessionMirror: RemoteTmuxControlPaneMutationOwner {
         mirror.updatePaneTitle(paneId)
     }
 
+    /// Agent messages target the actual surface of a pane, never its window's
+    /// container panel. An inactive sibling must not inherit a focused inbox.
+    func piBridge(for surface: UUID) -> RemoteTmuxPiBridge? {
+        guard let pane = tmuxPaneIdByControlSurface[surface], let bridge = piBridges[pane],
+              bridge.surface == surface, bridge.ready, RemoteTmuxPiBridge.enabled else { return nil }
+        return bridge
+    }
+
+    var preferredPiSurface: UUID? {
+        if let focused = workspace?.focusedPanelId, let window = windowIdByPanel[focused],
+           let pane = activePane(inWindow: window), let bridge = piBridges[pane], bridge.ready {
+            return bridge.surface
+        }
+        let ready = piBridges.values.filter(\.ready)
+        return ready.count == 1 ? ready.first?.surface : nil
+    }
+
     private func refreshAgentStatus() {
         guard let workspace else { return }
+        var live: [Int: RemoteTmuxPiBridge] = [:]
+        if connection.connectionState == .connected, host.transport == .ssh, RemoteTmuxPiBridge.enabled,
+           let session = connection.sessionId ?? seededSessionId {
+            for (pane, status) in connection.paneAgentStatuses {
+                guard let event = status.piEvent, let surface = controlSurfaceIdByPane[pane],
+                      controlPaneLocation(surfaceID: surface)?.pane.tmuxPaneID == pane else { continue }
+                let bridge: RemoteTmuxPiBridge
+                if let existing = piBridges[pane], existing.owner == event.owner,
+                   existing.surface == surface, existing.session == session {
+                    bridge = existing
+                } else {
+                    bridge = RemoteTmuxPiBridge(mirror: self, pane: pane, surface: surface,
+                                                owner: event.owner, session: session, exchange: piExchange)
+                }
+                live[pane] = bridge
+                bridge.invalidate(revision: event.revision)
+            }
+        }
+        for (pane, bridge) in piBridges where live[pane] !== bridge { bridge.stop() }
+        piBridges = live
         agentStatusProjector.reconcile(
             statuses: connection.paneAgentStatuses,
             panelByPane: windowIdByPane.compactMapValues { panelIdByWindow[$0] },
@@ -539,6 +578,8 @@ final class RemoteTmuxSessionMirror: RemoteTmuxControlPaneMutationOwner {
     }
 
     private func clearAgentStatus() {
+        for bridge in piBridges.values { bridge.stop() }
+        piBridges.removeAll()
         guard let workspace else { return }
         agentStatusProjector.reconcile(statuses: [:], panelByPane: [:], workspace: workspace)
     }

@@ -1,4 +1,5 @@
 import AppKit
+import CmuxAgentJournal
 import CmuxRemoteSession
 import Foundation
 import Testing
@@ -99,6 +100,59 @@ import Testing
         workspace.setAgentLifecycle(key: "claude_code", panelId: piPanelID, lifecycle: .running)
         #expect(controller.agentMessageResolveRecipient(workspaceTarget)?.surfaceId == piPanelID)
         #expect(controller.agentMessageResolveRecipient(workspaceTarget)?.hasAgent == true)
+    }
+
+    @Test(.exclusiveAppContext) func piHandshakeRoutesOnlyToTheProjectedSurfaceAndRequiresReceipt() async throws {
+        _ = NSApplication.shared
+        let app = AppDelegate()
+        AppDelegate.shared = app
+        let manager = TabManager(autoWelcomeIfNeeded: false, createInitialWorkspace: false)
+        let workspace = manager.addWorkspace(select: false, autoWelcomeIfNeeded: false)
+        let (windowID, window) = RemoteTmuxRoutingFixture.registerWindowedContext(appDelegate: app, manager: manager)
+        workspace.isRemoteTmuxMirror = true
+        let connection = RemoteTmuxControlConnection(host: RemoteTmuxHost(destination: "pi.test"), sessionName: "work")
+        connection.handle(.enter)
+        let layout = RemoteTmuxLayoutNode(width: 80, height: 24, x: 0, y: 0, content: .pane(7))
+        connection.windowsByID[1] = RemoteTmuxWindow(id: 1, width: 80, height: 24, layout: layout)
+        connection.windowOrder = [1]
+        connection.publishedWindowIdByPane = [7: 1]
+        let mirror = RemoteTmuxSessionMirror(host: connection.host, sessionName: "work", seededSessionId: 3,
+                                             connection: connection, tabManager: manager, workspace: workspace)
+        defer {
+            mirror.detachObserver()
+            window.close()
+            manager.window = nil
+            workspace.teardownAllPanels()
+            app.unregisterMainWindowContextForTesting(windowId: windowID)
+        }
+        let owner = String(repeating: "a", count: 32)
+        mirror.piExchange = { _, request in
+            guard request.pane == "%7", request.session == "$3", request.owner == owner else { return nil }
+            return .init(owner: owner, turn: 1, completed: request.message != nil, prompt: "Check sorting",
+                         answer: request.message == nil ? nil : "Sorted", title: nil, accepted: request.message?.id,
+                         reply: .init(id: "unissued", body: "Must not route"))
+        }
+        connection.handle(.subscriptionChanged(name: "cmux_agent_7",
+            value: #"{"agent":"pi","state":"idle"}"# + "|\(owner)|\(owner):1"))
+        let bridge = try #require(mirror.piBridges[7])
+        await bridge.waitForExchange()
+        let surface = try #require(mirror.controlSurfaceIdByPane[7])
+        let controller = TerminalController.shared
+        #expect(controller.agentMessageResolveRecipient(workspace.id.uuidString)?.surfaceId == surface)
+        #expect(controller.agentMessageResolveRecipient(surface.uuidString)?.hasAgent == true)
+        #expect(controller.agentMessageResolveRecipient(surface.uuidString, allowedSurfaceIDs: [surface]) == nil)
+        #expect(workspace.latestSubmittedMessage == "Check sorting")
+        let store = AgentMessageCenter.store
+        let message = try store.append(AgentMessageDraft(senderName: "sender", recipientSurfaceId: surface.uuidString,
+                                                        recipientWorkspaceId: workspace.id.uuidString, body: "question"))
+        bridge.invalidate()
+        await bridge.waitForExchange()
+        #expect(store.message(id: message.id)?.deliveredVia == "pi.ssh-tmux")
+        #expect(workspace.latestConversationMessage == "Sorted")
+        #expect(store.messages(surfaceId: surface.uuidString).count == 1)
+        connection.handle(.subscriptionChanged(name: "cmux_agent_7", value: ""))
+        #expect(mirror.piBridge(for: surface) == nil)
+        #expect(controller.agentMessageResolveRecipient(surface.uuidString) == nil)
     }
 
     @Test func workspaceStatusUsesMostUrgentPaneAcrossPanels() throws {

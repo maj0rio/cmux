@@ -163,7 +163,7 @@ actor RemoteTmuxSSHTransport {
     /// A leading literal `tmux` is the `runTmux(_:)` contract and selects the
     /// remote tmux resolver; other commands are treated as explicit remote argv.
     @discardableResult
-    func run(_ remoteArgs: [String]) async throws -> RemoteTmuxCommandResult {
+    func run(_ remoteArgs: [String], privateInput: Data? = nil) async throws -> RemoteTmuxCommandResult {
         try host.ensureControlSocketDirectory()
         let remoteCommand: String
         if remoteArgs.first == "tmux" {
@@ -175,10 +175,12 @@ actor RemoteTmuxSSHTransport {
         }
         // `--` ends ssh option parsing so a destination beginning with `-`
         // (e.g. `-oProxyCommand=…`) can never be consumed as an ssh option.
-        let sshArgs =
-            host.sshControlArguments(controlPersistSeconds: controlPersistSeconds, batchMode: true)
+        // A host's RequestTTY=force must never echo private JSON into stdout.
+        let privateChannel = privateInput == nil ? [] : ["-T", "-o", "ForwardAgent=no"]
+        let sshArgs = privateChannel
+            + host.sshControlArguments(controlPersistSeconds: controlPersistSeconds, batchMode: true)
             + ["--", host.destination, remoteCommand]
-        return try await Self.runProcess(executable: sshExecutablePath, arguments: sshArgs)
+        return try await Self.runProcess(executable: sshExecutablePath, arguments: sshArgs, privateInput: privateInput)
     }
 
     /// Opens the shared SSH ControlMaster (if it isn't already up) and confirms it
@@ -473,7 +475,8 @@ actor RemoteTmuxSSHTransport {
     /// alive because `process` retains them until this function returns.
     private static func runProcess(
         executable: String,
-        arguments: [String]
+        arguments: [String],
+        privateInput: Data? = nil
     ) async throws -> RemoteTmuxCommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -483,7 +486,12 @@ actor RemoteTmuxSSHTransport {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
+        let inputPipe = privateInput.map { _ in Pipe() }
+        if let inputPipe {
+            process.standardInput = inputPipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
 
         let outFD = outPipe.fileHandleForReading.fileDescriptor
         let errFD = errPipe.fileHandleForReading.fileDescriptor
@@ -511,6 +519,14 @@ actor RemoteTmuxSSHTransport {
                     }
                     do {
                         try process.run()
+                        if let inputPipe, let privateInput {
+                            // Never put message content in argv, a file, or tmux's command queue.
+                            let writer = inputPipe.fileHandleForWriting
+                            DispatchQueue.global(qos: .utility).async {
+                                defer { try? writer.close() }
+                                try? writer.write(contentsOf: privateInput)
+                            }
+                        }
                         if Task.isCancelled {
                             cancellation.cancel()
                         }

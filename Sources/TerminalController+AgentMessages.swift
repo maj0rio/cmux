@@ -368,6 +368,10 @@ extension TerminalController {
             if let workspace = workspaces.first(where: { $0.id == id }) {
                 return agentMessageRecipient(in: workspace, allowedSurfaceIDs: allowedSurfaceIDs)
             }
+            if allowedSurfaceIDs == nil,
+               let workspace = workspaces.first(where: { $0.remoteTmuxSessionMirror?.piBridge(for: id) != nil }) {
+                return agentMessageRecipient(workspace: workspace, surfaceId: id)
+            }
             if let workspace = workspaces.first(where: { $0.panels[id] != nil }) {
                 guard allowedSurfaceIDs == nil || allowedSurfaceIDs?.contains(id) == true else {
                     return nil
@@ -393,6 +397,12 @@ extension TerminalController {
         in workspace: Workspace,
         allowedSurfaceIDs: Set<UUID>? = nil
     ) -> AgentMessageRecipient? {
+        // A remote relay must never gain access to another SSH connection's
+        // inbox. Only a local caller can opt into this mirror's ready route.
+        if allowedSurfaceIDs == nil, let mirror = workspace.remoteTmuxSessionMirror,
+           let surface = mirror.preferredPiSurface, mirror.piBridge(for: surface) != nil {
+            return agentMessageRecipient(workspace: workspace, surfaceId: surface)
+        }
         let terminalIds = workspace.panels.compactMap { (id, panel) -> UUID? in
             guard panel is TerminalPanel,
                   allowedSurfaceIDs == nil || allowedSurfaceIDs?.contains(id) == true else {
@@ -430,8 +440,9 @@ extension TerminalController {
 
     @MainActor
     private func agentMessageHasAgent(workspace: Workspace, surfaceId: UUID) -> Bool {
-        // The ssh-tmux Pi extension reports activity but has no message inbox hook.
-        workspace.agentLifecycleStatesByPanelId[surfaceId]?.keys.contains {
+        if workspace.remoteTmuxSessionMirror?.piBridge(for: surfaceId) != nil { return true }
+        // A badge alone (including an older helper) is not an inbox.
+        return workspace.agentLifecycleStatesByPanelId[surfaceId]?.keys.contains {
             !workspace.isRemoteTmuxMirror || $0 != "cmux.remote.agent:pi"
         } == true
     }
