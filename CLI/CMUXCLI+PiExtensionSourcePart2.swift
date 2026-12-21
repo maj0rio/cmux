@@ -300,11 +300,118 @@ function createPiLifecycleQueue(): PiLifecycleQueue {
   };
 }
 
+// The wait hook uses the same short-lived socket polls as Claude. It returns
+// one deferred lease on stdout. Never put message bodies in argv, the prompt
+// editor, or sendUserMessage (which would identify the sender as the user).
+function piInbox(pi: ExtensionAPI, dispatcher: PiCmuxCommandDispatcher, context: PiExtensionContextSnapshot) {
+  const surface = firstString(process.env.CMUX_SURFACE_ID);
+  const inherited = process.env.CMUX_PI_INBOX_SURFACE;
+  if (!surface || inherited?.toLowerCase() === surface.toLowerCase() ||
+      process.env.CMUX_PI_HOOKS_DISABLED === "1" || !process.env.CMUX_SOCKET_PATH?.startsWith("/")) return;
+  process.env.CMUX_PI_INBOX_SURFACE = surface;
+  const pollerKey = randomUUID();
+  const delivered = new Set<string>();
+  const unread = new Set<string>();
+  let pending: { nonce: string; lease: string; ids: string[] } | undefined;
+  let stopped = false;
+  let cancel: (() => void) | undefined;
+
+  const rpc = (method: string, params: HookExtra) => dispatcher.run(
+    ["rpc", method, JSON.stringify(params)], context.cwd, undefined, context,
+  );
+  const acknowledge = async (lease: string) => {
+    // A follow-up can spend longer than the lease lifetime behind a tool.
+    // Remember accepted ids until the store confirms delivery, so an expired
+    // lease mixed with fresh messages cannot trigger the same turn again.
+    const result = parseJSONOutput(await rpc("agent.message.ack", {
+      surface_id: surface, poller_key: pollerKey, lease_id: lease, via: "pi.wake",
+    }));
+    if (Array.isArray(result?.messages)) {
+      for (const message of result.messages) delivered.delete(message.id);
+    }
+    wait(false);
+  };
+  const wait = (register: boolean) => {
+    if (stopped || !dispatcher.canDispatch(context.sessionId)) return;
+    const child = spawn(cmuxExecutable(), ["hooks", "pi", "inbox-wait"], {
+      env: hookEnvironment(context.cwd, true), stdio: ["pipe", "pipe", "ignore"],
+    });
+    cancel = () => child.kill();
+    child.on("error", () => {});
+    child.stdin.on("error", () => {});
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (output.length + chunk.length > 8 * 1024 * 1024) child.kill();
+      else output += chunk;
+    });
+    child.on("close", (code) => {
+      cancel = undefined;
+      if (stopped || code !== 0 || !output || !dispatcher.canDispatch(context.sessionId)) return;
+      try {
+        const claim = JSON.parse(output);
+        if (claim.surface_id?.toLowerCase() !== surface.toLowerCase() || !firstString(claim.lease_id) ||
+            !Array.isArray(claim.messages) || !claim.messages.length) return;
+        const fresh = new Map<string, string>();
+        for (const message of claim.messages) {
+          if (!firstString(message.id) || !firstString(message.text)) return;
+          if (!delivered.has(message.id)) fresh.set(message.id, message.text);
+        }
+        if (!fresh.size) { void acknowledge(claim.lease_id); return; }
+        pending = { nonce: randomUUID(), lease: claim.lease_id, ids: [...fresh.keys()] };
+        pi.sendMessage({
+          customType: "cmux-agent-message", display: true,
+          content: [...fresh.values()].join("\n\n"), details: { delivery: pending.nonce },
+        }, { triggerTurn: true, deliverAs: "followUp" });
+      } catch (_) {
+        // A failed handoff must leave the messages queued, not acknowledge them.
+        pending = undefined;
+        wait(false);
+      }
+    });
+    child.stdin.end(JSON.stringify({ poller_key: pollerKey, register }));
+  };
+  return {
+    start() { wait(true); },
+    received(message: unknown) {
+      if (!pending || objectValue(message, ["role"]) !== "custom" ||
+          objectValue(message, ["customType"]) !== "cmux-agent-message" ||
+          objectValue(objectValue(message, ["details"]), ["delivery"]) !== pending.nonce) return;
+      const { ids, lease } = pending;
+      pending = undefined;
+      for (const id of ids) { delivered.add(id); unread.add(id); }
+      void acknowledge(lease);
+    },
+    settled(discardedFollowUp = false) {
+      if (pending && discardedFollowUp) {
+        // An abort can discard a queued follow-up before message_start. Do
+        // not acknowledge it. Resume waiting for this or another live lease.
+        pending = undefined;
+        wait(false);
+      }
+      if (!unread.size) return;
+      const ids = [...unread];
+      unread.clear();
+      void rpc("agent.message.mark_read", { ids }).then((result) => {
+        const read = parseJSONOutput(result)?.read;
+        if (Array.isArray(read)) for (const id of read) delivered.delete(id);
+      });
+    },
+    stop() {
+      stopped = true;
+      cancel?.();
+      if (inherited === undefined) delete process.env.CMUX_PI_INBOX_SURFACE;
+      else process.env.CMUX_PI_INBOX_SURFACE = inherited;
+    },
+  };
+}
+
 export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
   const dispatcher = new PiCmuxCommandDispatcher();
   const sessionStates = new Map<string, SessionState>();
   const lifecycleTasks = createPiLifecycleQueue();
   let restorePiUIDialogHooks: (() => void) | undefined;
+  let inbox: ReturnType<typeof piInbox>;
 
   const enqueueLifecycleTask = (
     sessionId: string,
@@ -329,11 +436,22 @@ export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
       ctx,
       enqueueLifecycleTask,
     );
+    inbox?.stop();
+    // RPC sessions also have a UI. Only a terminal session may own the inbox.
+    const receiver = sessionId && ctx.mode === "tui" && ctx.hasUI ? piInbox(pi, dispatcher, context) : undefined;
+    inbox = receiver;
     if (!sessionId) return;
     enqueueLifecycleTask(sessionId, context, async () => {
       await sendHook(dispatcher, "session-start", context);
+      receiver?.start();
       await publishPiWorkspaceMetadata(dispatcher, context, sessionId);
     });
+  });
+
+  pi.on("message_start", (event) => {
+    // sendMessage returns void even if the run subsequently fails to start.
+    // Acknowledge only after Pi actually consumes our custom message.
+    inbox?.received(event.message);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -428,6 +546,7 @@ export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
     };
     // Older Pi versions do not emit agent_settled, so retain their established completion behavior.
     if (!supportsAgentSettled()) {
+      inbox?.settled();
       const completion = settleTurn(sessionStates, sessionId);
       if (completion) {
         enqueueLifecycleTask(sessionId, context, () => (
@@ -437,11 +556,12 @@ export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
     }
   });
 
-  pi.on("agent_settled", (_event, ctx) => {
+  pi.on("agent_settled", (event, ctx) => {
     const context = snapshotContext(ctx);
     const isIdle = ctx.isIdle();
     const sessionId = context.sessionId;
     if (!sessionId || !isIdle) return;
+    inbox?.settled(event?.aborted === true && !ctx.hasPendingMessages());
     // Consume pending completion before subprocess calls so duplicate settlement cannot notify twice.
     const completion = settleTurn(sessionStates, sessionId);
     if (completion) {
@@ -452,6 +572,8 @@ export default function cmuxPiSessionExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    inbox?.stop();
+    inbox = undefined;
     const context = snapshotContext(ctx);
     const sessionId = context.sessionId;
     if (!sessionId) {

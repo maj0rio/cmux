@@ -45951,7 +45951,7 @@ export default {
                 throw CLIError(message: "Unknown hooks target: \(first)")
             }
             telemetry.breadcrumb("hooks.\(def.name).dispatch")
-            if def.name == "codex" || def.name == "kiro",
+            if def.name == "codex" || def.name == "kiro" || (def.name == "pi" && rest.first == "inbox-wait"),
                try runAgentInboxHookIfMatched(agent: def.name, commandArgs: rest, client: client) {
                 return
             }

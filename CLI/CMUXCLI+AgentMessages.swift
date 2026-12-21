@@ -248,13 +248,43 @@ extension CMUXCLI {
         let isStop = hookEvent == "Stop" || hookEvent == "StopFailure"
         let agentPID = env["CMUX_CLAUDE_PID"].flatMap { Int32($0) }
         let pollerKey = UUID().uuidString
-        var registered = false
+        waitForAgentInbox(
+            surfaceId: surfaceId, pollerKey: pollerKey, register: true,
+            markDeliveredRead: isStop, via: "claude.wake", client: client,
+            isAlive: {
+                guard let agentPID, agentPID > 1 else { return true }
+                return kill(agentPID, 0) == 0 || errno != ESRCH
+            }
+        ) { claim in
+            guard let text = claim["text"] as? String, !text.isEmpty else { return }
+            FileHandle.standardError.write(Data((text + "\n").utf8))
+            if let leaseID = claim["lease_id"] as? String {
+                _ = Self.agentInboxAcknowledge(
+                    surfaceId: surfaceId, pollerKey: pollerKey, leaseID: leaseID,
+                    via: "claude.wake", client: client
+                )
+            }
+            exit(2)
+        }
+    }
+
+    /// Share the short-connection poll and deferred claim protocol. Claude
+    /// acknowledges on stderr delivery; Pi waits for its message_start event.
+    func waitForAgentInbox(
+        surfaceId: String,
+        pollerKey: String,
+        register: Bool,
+        markDeliveredRead: Bool,
+        via: String,
+        client: SocketClient,
+        isAlive: () -> Bool,
+        deliver: ([String: Any]) -> Void
+    ) -> Never {
+        var registered = !register
         var consecutiveFailures = 0
         while true {
             AgentInboxPollIteration.withAgentInboxPollIteration {
-                if let agentPID, agentPID > 1, kill(agentPID, 0) != 0, errno == ESRCH {
-                    exit(0)
-                }
+                guard isAlive() else { exit(0) }
                 do {
                     defer { client.close() }
                     let payload = try client.sendV2(
@@ -263,7 +293,7 @@ extension CMUXCLI {
                             "surface_id": surfaceId,
                             "poller_key": pollerKey,
                             "register": !registered,
-                            "mark_delivered_read": !registered && isStop,
+                            "mark_delivered_read": !registered && markDeliveredRead,
                         ],
                         responseTimeout: 5
                     )
@@ -272,29 +302,15 @@ extension CMUXCLI {
                     if payload["status"] as? String == "superseded" {
                         exit(0)
                     }
-                    if (payload["queued"] as? Int ?? 0) > 0, payload["held"] as? Bool != true {
-                        let deferred = Self.agentInboxDeferredClaim(
-                            surfaceId: surfaceId,
-                            via: "claude.wake",
-                            pollerKey: pollerKey,
-                            client: client
-                        )
-                        if !deferred.text.isEmpty {
-                            FileHandle.standardError.write(Data((deferred.text + "\n").utf8))
-                            if let leaseID = deferred.leaseID {
-                                _ = Self.agentInboxAcknowledge(
-                                    surfaceId: surfaceId,
-                                    pollerKey: pollerKey,
-                                    leaseID: leaseID,
-                                    via: "claude.wake",
-                                    client: client
-                                )
-                            }
-                            exit(2)
-                        }
+                    if (payload["queued"] as? Int ?? 0) > 0, payload["held"] as? Bool != true,
+                       isAlive(), let claim = Self.agentInboxDeferredClaim(
+                           surfaceId: surfaceId, via: via, pollerKey: pollerKey, client: client
+                       ), claim["lease_id"] != nil || (claim["text"] as? String)?.isEmpty == false {
+                        deliver(claim)
+                        exit(0)
                     }
                 } catch {
-                    // The app may be restarting. Keep trying while Claude lives,
+                    // The app may be restarting. Keep trying while the agent lives,
                     // for up to about ten minutes; a restarted app hands the
                     // surface to the first poller that checks in.
                     consecutiveFailures += 1
@@ -313,8 +329,8 @@ extension CMUXCLI {
         via: String,
         pollerKey: String,
         client: SocketClient
-    ) -> (text: String, leaseID: String?) {
-        let payload = try? client.sendV2(
+    ) -> [String: Any]? {
+        try? client.sendV2(
             method: "agent.message.claim",
             params: [
                 "surface_id": surfaceId,
@@ -324,10 +340,6 @@ extension CMUXCLI {
                 "poller_key": pollerKey,
             ],
             responseTimeout: 3
-        )
-        return (
-            payload?["text"] as? String ?? "",
-            payload?["lease_id"] as? String
         )
     }
 

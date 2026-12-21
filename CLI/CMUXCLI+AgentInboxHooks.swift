@@ -1,10 +1,11 @@
+import CmuxAgentJournal
 import Foundation
 
-/// Agent inbox delivery through Claude, Codex, and Kiro hook protocols.
+/// Agent inbox delivery through Claude, Codex, Kiro, and Pi hook protocols.
 extension CMUXCLI {
     // MARK: - Hooks
 
-    /// Handles `hooks <claude|codex|kiro> inbox-*`. Returns false for any other
+    /// Handles `hooks <claude|codex|kiro|pi> inbox-*`. Returns false for any other
     /// hook subcommand. Every path fails open: a missing surface, a disabled
     /// integration or a socket error prints the agent's no-op answer. Kiro's
     /// no-op answer is empty output, because Kiro adds a prompt-submit hook's
@@ -62,6 +63,25 @@ extension CMUXCLI {
             if !text.isEmpty { print(Self.agentInboxStopOutput(text: text)) }
         case ("kiro", _):
             break
+        case ("pi", "inbox-wait"):
+            let parent = getppid()
+            guard !client.isRelayBacked, parent > 1,
+                  let key = input["poller_key"] as? String, UUID(uuidString: key) != nil,
+                  let surface = UUID(uuidString: surfaceId),
+                  case .resolved(let target) = liveAgentPidDeliveryTarget(pid: Int(parent), client: client),
+                  UUID(uuidString: target.surfaceId) == surface else { return true }
+            // One wait per delivery. Only the first one registers; a stale
+            // extension must not take ownership back after being superseded.
+            waitForAgentInbox(
+                surfaceId: surface.uuidString, pollerKey: key, register: input["register"] as? Bool == true,
+                markDeliveredRead: false, via: "pi.wake", client: client,
+                isAlive: { getppid() == parent }
+            ) { claim in
+                guard getppid() == parent,
+                      let output = Self.piInboxLease(claim, surfaceId: surface.uuidString) else { return }
+                print(output)
+                fflush(stdout)
+            }
         case ("claude", "inbox-wait"):
             runClaudeInboxWait(surfaceId: surfaceId, input: input, client: client, env: env)
         case (_, "inbox-drain"):
@@ -91,6 +111,31 @@ extension CMUXCLI {
         }
         fflush(stdout)
         return true
+    }
+
+    /// Render each message independently using the shared prompt format so
+    /// Pi can deduplicate part of a redelivered lease. Reject a mixed target
+    /// rather than returning a partial batch that the agent might acknowledge.
+    private static func piInboxLease(_ claim: [String: Any], surfaceId: String) -> String? {
+        guard let lease = claim["lease_id"] as? String,
+              let rows = claim["messages"] as? [[String: Any]], !rows.isEmpty else { return nil }
+        var messages: [[String: String]] = []
+        for row in rows {
+            guard let id = row["id"] as? String, let thread = row["thread_id"] as? String,
+                  let sender = row["sender_name"] as? String, let body = row["body"] as? String,
+                  row["recipient_surface_id"] as? String == surfaceId else { return nil }
+            let message = AgentMessage(
+                id: id, threadId: thread, senderName: sender,
+                senderSurfaceId: row["sender_surface_id"] as? String,
+                senderWorkspaceId: row["sender_workspace_id"] as? String,
+                recipientSurfaceId: surfaceId,
+                recipientWorkspaceId: row["recipient_workspace_id"] as? String,
+                body: body, createdAt: Date(timeIntervalSince1970: row["created_at"] as? Double ?? 0),
+                inReplyTo: row["in_reply_to"] as? String
+            )
+            messages.append(["id": id, "text": [message].agentPromptText])
+        }
+        return agentInboxJSON(["surface_id": surfaceId, "lease_id": lease, "messages": messages])
     }
 
     /// Confirms that a live Kiro process still resolves to the hook's surface.
