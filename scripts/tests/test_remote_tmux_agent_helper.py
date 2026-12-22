@@ -562,7 +562,8 @@ const {createInterface} = require('node:readline');
                 owner = tmux('show-options', '-pvt', pane, '@cmux_agent_owner')
                 self.assertRegex(owner, '^[a-f0-9]{32}$')
                 def exchange(reject=False, **kwargs):
-                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False}, **kwargs)
+                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False,
+                                    'titleScope':'work'}, **kwargs)
                     result = subprocess.run([sys.executable, helper, '--pi-exchange', name], env=env,
                                             input=json.dumps(request), text=True, capture_output=True, timeout=6)
                     if reject:
@@ -608,6 +609,9 @@ const {createInterface} = require('node:readline');
                 self.assertLess(final['completedAt'], restored['completedAt'])
                 self.assertEqual(restored['titleAt'], named['titleAt'])
                 self.assertEqual(exchange()['completedAt'], restored['completedAt'])
+                # A confirmed manual rename changes the tmux session name. A
+                # fresh workspace no longer knows it used to be user-owned.
+                self.assertNotIn('title', exchange(titleScope='My workspace', naming=True))
                 step('reply')
                 self.assertEqual(exchange()['reply'], {'id':'m1', 'body':'private reply'})
                 exchange(receipt='m1')
