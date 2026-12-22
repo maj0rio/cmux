@@ -14,6 +14,7 @@ struct SidebarAppKitRowCellTests {
     private static func makeSnapshot(
         title: String = "Workspace",
         customDescription: String? = nil,
+        latestConversationMessage: String? = nil,
         isPinned: Bool = false,
         metadataEntries: [SidebarStatusEntry] = [],
         metadataBlocks: [SidebarMetadataBlock] = [],
@@ -37,7 +38,7 @@ struct SidebarAppKitRowCellTests {
             remoteStateHelpText: "",
             showsRemoteReconnectAffordance: false,
             copyableSidebarSSHError: nil,
-            latestConversationMessage: nil,
+            latestConversationMessage: latestConversationMessage,
             metadataEntries: metadataEntries,
             metadataBlocks: metadataBlocks,
             latestLog: nil,
@@ -70,6 +71,7 @@ struct SidebarAppKitRowCellTests {
         canClose: Bool = true,
         settings: SidebarTabItemSettingsSnapshot? = nil,
         customDescription: String? = nil,
+        latestConversationMessage: String? = nil,
         metadataEntries: [SidebarStatusEntry] = [],
         metadataBlocks: [SidebarMetadataBlock] = [],
         compactStatusGlyph: SidebarCompactStatusGlyph? = nil,
@@ -84,6 +86,7 @@ struct SidebarAppKitRowCellTests {
             index: 0,
             snapshot: makeSnapshot(
                 customDescription: customDescription,
+                latestConversationMessage: latestConversationMessage,
                 isPinned: isPinned,
                 metadataEntries: metadataEntries,
                 metadataBlocks: metadataBlocks,
@@ -309,6 +312,47 @@ struct SidebarAppKitRowCellTests {
         #expect(Self.accessibilityLinks(in: subtitle).isEmpty)
         #expect(subtitle.maximumNumberOfLines == model.settings.notificationMessageLineLimit)
         #expect(cell.currentModelForMeasurement?.latestNotificationText == markdown)
+    }
+
+    @Test
+    func compactConversationPreviewReservesHeightWithoutShowingNotificationText() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "sidebarCompactAgentStatus")
+        defaults.set(true, forKey: IMessageModeSettings.key)
+
+        func render(_ message: String?) -> (height: CGFloat, subtitles: [SidebarRowTextView]) {
+            var model = Self.makeModel(
+                settings: SidebarTabItemSettingsSnapshot(defaults: defaults),
+                latestConversationMessage: message,
+                compactStatusGlyph: SidebarCompactStatusGlyph.resolve(.init(lifecycleStates: [.idle]))
+            )
+            model.latestNotificationText = "Private notification"
+            let cell = Self.configuredCell(model: model)
+            cell.frame = NSRect(x: 0, y: 0, width: 280, height: 100)
+            let height = cell.layoutContent(model: model, width: 280, apply: false)
+            let laidOut = cell.layoutContent(model: model, width: 280, apply: true)
+            #expect(laidOut == height)
+            let subtitles = Self.descendants(of: cell).compactMap { $0 as? SidebarRowTextView }
+                .filter { !$0.isHidden && $0.stringValue != model.snapshot.title }
+            return (height, subtitles)
+        }
+
+        let empty = render("  \n ")
+        #expect(empty.subtitles.isEmpty)
+        let one = render("  First  ")
+        #expect(one.subtitles.map(\.stringValue) == ["First"])
+        #expect(one.height > empty.height)
+        let two = render("First\nSecond\nThird")
+        #expect(two.subtitles.map(\.stringValue) == ["First\nSecond …"])
+        #expect(two.subtitles.first?.maximumNumberOfLines == 2)
+        #expect(two.height > one.height)
+        defaults.set(true, forKey: "sidebarHideAllDetails")
+        #expect(render("First").subtitles.isEmpty)
+        defaults.set(false, forKey: "sidebarHideAllDetails")
+        defaults.set(false, forKey: IMessageModeSettings.key)
+        #expect(render("First").subtitles.isEmpty)
     }
 
     static func descendants(of view: NSView) -> [NSView] {
