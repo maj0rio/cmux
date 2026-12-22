@@ -335,7 +335,7 @@ struct SidebarAppKitRowCellTests {
             let laidOut = cell.layoutContent(model: model, width: 280, apply: true)
             #expect(laidOut == height)
             let subtitles = Self.descendants(of: cell).compactMap { $0 as? SidebarRowTextView }
-                .filter { !$0.isHidden && $0.stringValue != model.snapshot.title }
+                .filter { !$0.isHiddenOrHasHiddenAncestor && $0.stringValue != model.snapshot.title }
             return (height, subtitles)
         }
 

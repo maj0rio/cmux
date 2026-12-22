@@ -16503,24 +16503,12 @@ struct TabItemView: View, Equatable {
         let accessibilityHintText = String(localized: "sidebar.workspace.accessibilityHint", defaultValue: "Activate to focus this workspace. Drag to reorder, or use Move Up and Move Down actions.")
         let moveUpActionText = String(localized: "sidebar.workspace.moveUpAction", defaultValue: "Move Up")
         let moveDownActionText = String(localized: "sidebar.workspace.moveDownAction", defaultValue: "Move Down")
-        let latestNotificationSubtitle = latestNotificationText
-        let conversationMessageSubtitle = !settings.hidesAllDetails && settings.iMessageModeEnabled
-            ? workspaceSnapshot.latestConversationMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            : nil
-        let effectiveSubtitle = latestNotificationSubtitle ?? conversationMessageSubtitle
-        let subtitleLineLimit = latestNotificationSubtitle == nil ? 2 : settings.notificationMessageLineLimit
-        // Bound notification payloads before shaping so pathological text stays cheap in lazy, Equatable rows.
-        // Compact status rows are one line; the notification leads the glyph's tooltip instead.
-        let displayedSubtitle = workspaceSnapshot.compactStatusGlyph != nil
-            ? nil
-            : effectiveSubtitle.map { subtitle in
-                let display = subtitle.sidebarBoundedDisplayString(maxDisplayedLines: subtitleLineLimit, maxDisplayedCharacters: 4096)
-                return latestNotificationSubtitle == nil
-                    ? display
-                    : SidebarMarkdownRenderer(markdown: display).plainText
-            }
+        let displayedSubtitle = workspaceSnapshot.subtitle(
+            settings: settings,
+            latestNotificationText: latestNotificationText
+        )
         let detailVisibility = visibleAuxiliaryDetails
-        // Compact status rows are one line, so title wrapping does not undo it.
+        // Compact titles stay on one line even when a conversation preview follows.
         let titleLineLimit = settings.wrapsWorkspaceTitles && workspaceSnapshot.compactStatusGlyph == nil
             ? Self.maxWrappedTitleLines
             : 1
@@ -16672,10 +16660,10 @@ struct TabItemView: View, Equatable {
             }
 
             if let subtitle = displayedSubtitle {
-                Text(subtitle)
+                Text(subtitle.text)
                     .font(magnifiedFont(scaledFontSize(10)))
                     .foregroundColor(activeSecondaryColor(0.8))
-                    .lineLimit(subtitleLineLimit)
+                    .lineLimit(subtitle.lineLimit)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)

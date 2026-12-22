@@ -670,26 +670,11 @@ final class SidebarWorkspaceRowTableCellView: NSTableCellView {
             }
         }
 
-        let conversationSubtitle: String? = {
-            guard !settings.hidesAllDetails, settings.iMessageModeEnabled else { return nil }
-            let trimmed = snapshot.latestConversationMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (trimmed?.isEmpty == false) ? trimmed : nil
-        }()
-        // Compact status rows are one line; the notification leads the glyph's tooltip instead.
-        let effectiveSubtitle = snapshot.compactStatusGlyph != nil
-            ? nil
-            : model.latestNotificationText ?? conversationSubtitle
-        let subtitleLineLimit = model.latestNotificationText == nil ? 2 : settings.notificationMessageLineLimit
-        subtitleView.isHidden = effectiveSubtitle == nil
-        if let effectiveSubtitle {
-            subtitleView.maximumNumberOfLines = subtitleLineLimit
-            let display = effectiveSubtitle.sidebarBoundedDisplayString(
-                maxDisplayedLines: subtitleLineLimit,
-                maxDisplayedCharacters: 4096
-            )
-            subtitleView.stringValue = model.latestNotificationText == nil
-                ? display
-                : SidebarMarkdownRenderer(markdown: display).plainText
+        let subtitle = snapshot.subtitle(settings: settings, latestNotificationText: model.latestNotificationText)
+        subtitleView.isHidden = subtitle == nil
+        if let subtitle {
+            subtitleView.maximumNumberOfLines = subtitle.lineLimit
+            subtitleView.stringValue = subtitle.text
             subtitleView.font = .systemFont(ofSize: model.scaled(10))
             subtitleView.textColor = palette.secondary(0.8)
         }

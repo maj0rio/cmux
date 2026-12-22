@@ -1,3 +1,4 @@
+import CmuxFoundation
 import CmuxSidebar
 import CmuxWorkspaces
 import Foundation
@@ -110,6 +111,27 @@ struct SidebarWorkspaceSnapshotBuilder {
                 defaultValue: "%1$@ · %2$@"
             )
             return String(format: format, title, hostTitleSuffix)
+        }
+
+        /// Compact rows keep notifications in the glyph tooltip, but an explicit
+        /// iMessage preview still belongs below the title in either renderer.
+        func subtitle(
+            settings: SidebarTabItemSettingsSnapshot,
+            latestNotificationText: String?
+        ) -> (text: String, lineLimit: Int)? {
+            guard !settings.hidesAllDetails else { return nil }
+            if compactStatusGlyph == nil, settings.showsNotificationMessage, let latestNotificationText {
+                let limit = settings.notificationMessageLineLimit
+                let bounded = latestNotificationText.sidebarBoundedDisplayString(
+                    maxDisplayedLines: limit, maxDisplayedCharacters: 4096
+                )
+                return (SidebarMarkdownRenderer(markdown: bounded).plainText, limit)
+            }
+            guard settings.iMessageModeEnabled,
+                  let message = latestConversationMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !message.isEmpty else { return nil }
+            let limit = 2
+            return (message.sidebarBoundedDisplayString(maxDisplayedLines: limit, maxDisplayedCharacters: 4096), limit)
         }
 
         func accessibilityLabel(index: Int, workspaceCount: Int) -> String {
