@@ -1,6 +1,7 @@
 import AppKit
 import CmuxAgentJournal
 import CmuxRemoteSession
+import CmuxSettings
 import Foundation
 import Testing
 
@@ -237,6 +238,60 @@ import Testing
             return .init(owner: request.owner, turn: 0, completed: false, prompt: nil, answer: nil,
                          title: nil, accepted: request.message?.id, reply: nil, peer: peer)
         }
+    }
+
+    @Test(.exclusiveAppContext) func piReattachProjectsTheNewestEventsNotTheLastSSHResponse() async throws {
+        let key = AutomationCatalogSection().workspaceAutoNaming.userDefaultsKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        let manager = TabManager(autoWelcomeIfNeeded: false, createInitialWorkspace: false)
+        let workspace = manager.addWorkspace(select: false, autoWelcomeIfNeeded: false)
+        workspace.isRemoteTmuxMirror = true
+        let connection = RemoteTmuxControlConnection(host: RemoteTmuxHost(destination: "restore.test"), sessionName: "work")
+        connection.handle(.enter)
+        let layout = RemoteTmuxLayoutNode(width: 81, height: 24, x: 0, y: 0, content: .horizontal([
+            .init(width: 40, height: 24, x: 0, y: 0, content: .pane(7)),
+            .init(width: 40, height: 24, x: 41, y: 0, content: .pane(8))
+        ]))
+        connection.windowsByID[1] = RemoteTmuxWindow(id: 1, width: 81, height: 24, layout: layout)
+        connection.windowOrder = [1]
+        connection.publishedWindowIdByPane = [7: 1, 8: 1]
+        let mirror = RemoteTmuxSessionMirror(host: connection.host, sessionName: "work", seededSessionId: 3,
+                                             connection: connection, tabManager: manager, workspace: workspace)
+        defer {
+            mirror.detachObserver()
+            workspace.teardownAllPanels()
+        }
+        mirror.piExchange = { _, request in
+            let fields = request.pane == "%7"
+                ? #""prompt":"First","submittedAt":10,"answer":"Newest","completedAt":40"#
+                : #""prompt":"Second","submittedAt":20,"answer":"Older","completedAt":30,"title":"Sort the catalog","titleAt":30"#
+            let wire = #"{"owner":"\#(request.owner)","turn":1,"completed":true,\#(fields)}"#
+            return .parse(wire, owner: request.owner)
+        }
+        func attach(_ pane: Int, _ owner: String) async throws {
+            connection.handle(.subscriptionChanged(name: "cmux_agent_\(pane)",
+                value: #"{"agent":"pi","state":"idle"}"# + "|\(owner)|\(owner):1"))
+            let bridge = try #require(mirror.piBridges[pane])
+            await bridge.waitForExchange()
+            #expect(bridge.ready)
+        }
+        // The active pane completed last but its snapshot arrives first. Only the
+        // sibling had a title before detach; neither handshake should replay a turn.
+        try await attach(7, String(repeating: "a", count: 32))
+        let sibling = String(repeating: "b", count: 32)
+        try await attach(8, sibling)
+        #expect(workspace.latestSubmittedMessage == "Second")
+        #expect(workspace.latestConversationMessage == "Newest")
+        #expect(workspace.customTitle == "Sort the catalog")
+        #expect(workspace.effectiveCustomTitleSource == .auto)
+        workspace.setCustomTitle("My workspace")
+        connection.handle(.subscriptionChanged(name: "cmux_agent_8", value: ""))
+        try await attach(8, sibling)
+        #expect(workspace.customTitle == "My workspace")
+        #expect(workspace.effectiveCustomTitleSource == .user)
+        #expect(workspace.latestConversationMessage == "Newest")
     }
 
     @Test func workspaceStatusUsesMostUrgentPaneAcrossPanels() throws {
