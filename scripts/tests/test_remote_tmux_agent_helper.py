@@ -356,25 +356,37 @@ if sys.argv[1:2] == ['-e'] and 'PI_TEST_DRIVER' in os.environ:
 import json, os, subprocess, sys
 if 'NESTED_PANE' in os.environ:
     os.environ['TMUX_PANE'] = os.environ.pop('NESTED_PANE')
-    sys.exit(subprocess.call([os.environ['PI_TEST_SHIM'], 'child']))
-with open(os.environ['PROVIDER_LOG'], 'w') as f: json.dump(sys.argv[1:], f)
+    child = os.environ.get('PI_TEST_SHIM', 'pi')
+    sys.exit(subprocess.call([child, *json.loads(os.environ['CHILD_ARGS'])], timeout=5))
+with open(os.environ['PROVIDER_LOG'], 'w') as f:
+    json.dump([sys.argv[1:], 'CMUX_TMUX_PI_CONTEXT' in os.environ], f)
 """
-        for parent, pane in [("pi", "%7"), ("claude", "%7"), ("codex", "%7"), ("pi", "%8")]:
-            with self.subTest(parent=parent, pane=pane):
+        for parent, pane, args in [
+            ("pi", "%7", ["child"]), ("claude", "%7", ["child"]), ("codex", "%7", ["child"]),
+            ("pi", "%8", ["child"]), ("pi", "%8", ["--no-extensions", "child"]),
+        ]:
+            with self.subTest(parent=parent, pane=pane, args=args):
                 for name in {parent, "pi"}:
                     self._write_executable(self.bin / name, source)
                 self.tmux_log.write_text("")
-                result = self._run(str(shim.parent.parent / "agent.py"), "--launch", parent,
-                                   executable=sys.executable, extra_env={"PI_TEST_SHIM": str(shim), "NESTED_PANE": pane})
+                env = {"NESTED_PANE": pane, "CHILD_ARGS": json.dumps(args)}
+                if parent == "pi":
+                    # A direct tmux split inherits the launching Pi's PATH, not a fresh shell's.
+                    result = self._run_pi(shim, extra_env=env)
+                else:
+                    result = self._run(str(shim.parent.parent / "agent.py"), "--launch", parent,
+                                       executable=sys.executable, extra_env={**env, "PI_TEST_SHIM": str(shim)})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                argv = json.loads(self.provider_log.read_text())
+                argv, has_context = json.loads(self.provider_log.read_text())
                 claims = [call[5] for call in self._tmux_calls() if "set-option" in call and "@cmux_agent_owner" in call]
-                if pane == "%7":
-                    self.assertEqual(argv, ["child"])
+                if pane == "%7" or "--no-extensions" in args:
+                    self.assertEqual(argv, args)
+                    self.assertFalse(has_context)
                     self.assertEqual(claims, ["%7"])
                     self.assertEqual(len(self._pane_status_values()), 1)
                 else:
-                    self.assertEqual(argv[0], "-e")
+                    self.assertEqual(argv, ["-e", str(shim.resolve().parent.parent / "pi-status.ts"), *args])
+                    self.assertTrue(has_context)
                     self.assertEqual(claims, ["%7", "%8"])
 
     def test_pi_retries_final_clear_only_while_it_still_owns_the_pane(self):
@@ -667,7 +679,45 @@ const {createInterface} = require('node:readline');
         self.assertFalse(namespace["session_launch"]("codex", ["mcp", "list"]))
         self.assertTrue(namespace["session_launch"]("codex", ["exec", "hello"]))
 
-    def test_managed_bash_and_zsh_keep_interactive_startup(self):
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "bash is required for interactive startup")
+    def test_managed_bash_runs_login_and_bashrc_before_resolving_pi(self):
+        shim = self._installed_pi()
+        directory = shim.parent.parent
+        home = self.root / "home"
+        local_bin = home / ".local/bin"
+        local_bin.mkdir()
+        for name in ("pi", "tmux"):
+            shutil.copy2(self.bin / name, local_bin / name)
+        (home / ".bash_profile").write_text("export STARTUP=login\n")
+        (home / ".bashrc").write_text(
+            'STARTUP="$STARTUP:rc"\n'
+            'export PATH="$HOME/.local/bin:$PATH"\n'
+            'return 0\n'
+        )
+        result = self._run(
+            str(directory / "agent.py"), "--shell", "/bin/bash", executable=sys.executable,
+            input_text='echo "$STARTUP"\ncommand -v pi\n[[ $STARTUP = login:rc ]] && exec pi hello\nexit 1\n',
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout.splitlines()[-2:], ["login:rc", str(shim)])
+        self.assertEqual(json.loads(self.provider_log.read_text()), ["-e", str(directory.resolve() / "pi-status.ts"), "hello"])
+
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "bash is required for interactive startup")
+    def test_managed_bash_without_user_rc_stays_on_its_own_mirror_version(self):
+        self.root = self.root / "quoted ' $HOME"
+        self.root.mkdir()
+        shim = self._installed_pi()
+        directory = shim.parent.parent
+        # A later attachment can redirect the unversioned init.sh to another helper.
+        (directory.parent / "init.sh").write_text("exit 42\n")
+        result = self._run(
+            str(directory / "agent.py"), "--shell", "/bin/bash", executable=sys.executable,
+            input_text="command -v pi\nexit\n",
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout.splitlines()[-1], str(shim))
+
+    def test_managed_zsh_keeps_interactive_startup(self):
         module_source = HELPER.read_text()
         calls = []
 
@@ -685,16 +735,12 @@ const {createInterface} = require('node:readline');
         namespace = {"__name__": "cmux_tmux_agent_test", "__file__": str(HELPER)}
         exec(compile(module_source, str(HELPER), "exec"), namespace)
         namespace["os"] = FakeOS
-        for shell in ("/bin/bash", "/bin/zsh"):
-            with self.assertRaises(ExecCalled):
-                namespace["shell_launch"](shell)
+        with self.assertRaises(ExecCalled):
+            namespace["shell_launch"]("/bin/zsh")
 
-        self.assertEqual(calls[0][1][:2], ["/bin/bash", "-lic"])
-        self.assertIn("exec /bin/bash -i", calls[0][1][2])
-        self.assertNotIn("--norc", calls[0][1][2])
-        self.assertEqual(calls[1][1][:2], ["/bin/zsh", "-lic"])
-        self.assertIn("exec /bin/zsh -i", calls[1][1][2])
-        self.assertNotIn("-f", calls[1][1][2])
+        self.assertEqual(calls[0][1][:2], ["/bin/zsh", "-lic"])
+        self.assertIn("exec /bin/zsh -i", calls[0][1][2])
+        self.assertNotIn("-f", calls[0][1][2])
 
 
 if __name__ == "__main__":
