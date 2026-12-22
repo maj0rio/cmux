@@ -356,25 +356,37 @@ if sys.argv[1:2] == ['-e'] and 'PI_TEST_DRIVER' in os.environ:
 import json, os, subprocess, sys
 if 'NESTED_PANE' in os.environ:
     os.environ['TMUX_PANE'] = os.environ.pop('NESTED_PANE')
-    sys.exit(subprocess.call([os.environ['PI_TEST_SHIM'], 'child']))
-with open(os.environ['PROVIDER_LOG'], 'w') as f: json.dump(sys.argv[1:], f)
+    child = os.environ.get('PI_TEST_SHIM', 'pi')
+    sys.exit(subprocess.call([child, *json.loads(os.environ['CHILD_ARGS'])], timeout=5))
+with open(os.environ['PROVIDER_LOG'], 'w') as f:
+    json.dump([sys.argv[1:], 'CMUX_TMUX_PI_CONTEXT' in os.environ], f)
 """
-        for parent, pane in [("pi", "%7"), ("claude", "%7"), ("codex", "%7"), ("pi", "%8")]:
-            with self.subTest(parent=parent, pane=pane):
+        for parent, pane, args in [
+            ("pi", "%7", ["child"]), ("claude", "%7", ["child"]), ("codex", "%7", ["child"]),
+            ("pi", "%8", ["child"]), ("pi", "%8", ["--no-extensions", "child"]),
+        ]:
+            with self.subTest(parent=parent, pane=pane, args=args):
                 for name in {parent, "pi"}:
                     self._write_executable(self.bin / name, source)
                 self.tmux_log.write_text("")
-                result = self._run(str(shim.parent.parent / "agent.py"), "--launch", parent,
-                                   executable=sys.executable, extra_env={"PI_TEST_SHIM": str(shim), "NESTED_PANE": pane})
+                env = {"NESTED_PANE": pane, "CHILD_ARGS": json.dumps(args)}
+                if parent == "pi":
+                    # A direct tmux split inherits the launching Pi's PATH, not a fresh shell's.
+                    result = self._run_pi(shim, extra_env=env)
+                else:
+                    result = self._run(str(shim.parent.parent / "agent.py"), "--launch", parent,
+                                       executable=sys.executable, extra_env={**env, "PI_TEST_SHIM": str(shim)})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                argv = json.loads(self.provider_log.read_text())
+                argv, has_context = json.loads(self.provider_log.read_text())
                 claims = [call[5] for call in self._tmux_calls() if "set-option" in call and "@cmux_agent_owner" in call]
-                if pane == "%7":
-                    self.assertEqual(argv, ["child"])
+                if pane == "%7" or "--no-extensions" in args:
+                    self.assertEqual(argv, args)
+                    self.assertFalse(has_context)
                     self.assertEqual(claims, ["%7"])
                     self.assertEqual(len(self._pane_status_values()), 1)
                 else:
-                    self.assertEqual(argv[0], "-e")
+                    self.assertEqual(argv, ["-e", str(shim.resolve().parent.parent / "pi-status.ts"), *args])
+                    self.assertTrue(has_context)
                     self.assertEqual(claims, ["%7", "%8"])
 
     def test_pi_retries_final_clear_only_while_it_still_owns_the_pane(self):
