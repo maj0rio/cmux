@@ -400,6 +400,10 @@ def launch(agent, args):
             os.environ['CMUX_TMUX_AGENT_ROUTE'] = route
     except (OSError, ValueError, subprocess.SubprocessError):
         injected = []
+    if agent == 'pi' and injected:
+        # A direct tmux split inherits Pi's PATH. execv already targets the real
+        # binary, so restoring the shim here affects only child lookups.
+        os.environ['PATH'] = str(shim_dir) + os.pathsep + path
     os.execv(executable, [executable, *injected, *args])
 
 
