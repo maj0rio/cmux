@@ -245,7 +245,7 @@ final class RemoteTmuxPiBridge {
             receipt = nil
             pending = true
             guard let number = Int(peer.pane.dropFirst()), number >= 0, peer.pane == "%\(number)",
-                  let target = mirror.piBridges[number], target.owner == peer.owner else { return }
+                  let target = resolvePeer({ $0.piBridges[number] }), target.owner == peer.owner else { return }
             if await sendPeer(to: target, body: peer.body, store: store, workspace: workspace) {
                 receipt = peer.id
             }
@@ -256,19 +256,48 @@ final class RemoteTmuxPiBridge {
         }
     }
 
-    /// Resolve both endpoints from the same live mirror. No global terminal
-    /// lookup, fallback to focus, or remote-supplied cmux surface IDs.
+    /// A Mac-local grant names one SSH config destination and one tmux server
+    /// ("default" for the unnamed socket). No SSH overrides, hash-only matches,
+    /// host discovery or remote-supplied routing authority. Recheck on replies.
+    private func peerScope(_ source: RemoteTmuxSessionMirror) -> [RemoteTmuxSessionMirror] {
+        let host = source.host
+        guard let grant = UserDefaults.standard.dictionary(forKey: "remoteTmux.piPeerEndpoint") as? [String: String],
+              grant.count == 2, let destination = grant["destination"], !destination.isEmpty,
+              destination.utf8.elementsEqual(host.destination.utf8), grant["socket"] == (host.socketName ?? "default"),
+              host == RemoteTmuxHost(destination: destination, socketName: host.socketName),
+              let controller = AppDelegate.shared?.remoteTmuxController else { return [source] }
+        let mirrors = controller.sessionMirrors.values.filter {
+            $0.host == host && $0.host.destination.utf8.elementsEqual(host.destination.utf8)
+        }
+        return mirrors.contains(where: { $0 === source }) ? mirrors : [source]
+    }
+
+    /// A linked pane may be projected into more than one session. Count all
+    /// projections before considering readiness or a sender-supplied owner hint.
+    private func resolvePeer(_ lookup: (RemoteTmuxSessionMirror) -> RemoteTmuxPiBridge?) -> RemoteTmuxPiBridge? {
+        guard let mirror, mirror.workspace?.remoteTmuxSessionMirror === mirror else { return nil }
+        let scope = peerScope(mirror)
+        let matches = scope.compactMap(lookup)
+        guard matches.count == 1, let target = matches.first, let destination = target.mirror,
+              destination.workspace?.remoteTmuxSessionMirror === destination,
+              target.pane != pane,
+              scope.filter({ $0.controlSurfaceIdByPane[pane] != nil }).count == 1,
+              scope.filter({ $0.controlSurfaceIdByPane[target.pane] != nil }).count == 1,
+              destination === mirror || target.session != session else { return nil }
+        return target
+    }
+
     private func sendPeer(to target: RemoteTmuxPiBridge, body: String, store: AgentMessageStore,
                           workspace: Workspace, replyingTo: String? = nil) async -> Bool {
         let workspaceID = workspace.id.uuidString
-        guard let mirror, mirror.workspace === workspace, target.mirror === mirror,
-              isCurrent, ready, target.isCurrent, target.ready, target.session == session,
+        guard mirror?.workspace === workspace, let recipient = target.mirror?.workspace,
+              isCurrent, ready, target.isCurrent, target.ready,
               target.surface != surface, target.owner != owner,
               store.block(recipientSurfaceId: surface.uuidString, recipientWorkspaceId: workspaceID) == nil
         else { return false }
         var draft = AgentMessageDraft(senderName: "Pi (ssh-tmux %\(pane))", senderSurfaceId: surface.uuidString,
                                       senderWorkspaceId: workspaceID, recipientSurfaceId: target.surface.uuidString,
-                                      recipientWorkspaceId: workspaceID, body: body, inReplyTo: replyingTo)
+                                      recipientWorkspaceId: recipient.id.uuidString, body: body, inReplyTo: replyingTo)
         draft.senderInstance = instance
         draft.recipientInstance = target.instance
         // The journal's change handler wakes only the recipient bridge.
@@ -284,8 +313,9 @@ final class RemoteTmuxPiBridge {
               parent.recipientWorkspaceId == workspace.id.uuidString,
               let sender = parent.senderSurfaceId, let senderID = UUID(uuidString: sender) else { return }
         if let expected = parent.senderInstance {
-            guard parent.recipientInstance == instance, parent.senderWorkspaceId == workspace.id.uuidString,
-                  let peer = mirror?.piBridge(for: senderID), peer.instance == expected,
+            guard parent.recipientInstance == instance,
+                  let peer = resolvePeer({ $0.piBridge(for: senderID) }), peer.instance == expected,
+                  peer.mirror?.workspace?.id.uuidString == parent.senderWorkspaceId,
                   await sendPeer(to: peer, body: reply.body, store: store, workspace: workspace, replyingTo: parent.id)
             else { return }
         } else {

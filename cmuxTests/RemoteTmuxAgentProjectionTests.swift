@@ -218,7 +218,122 @@ import Testing
         #expect(store.messages(surfaceId: id).count == 1)
     }
 
+    @Test(.exclusiveAppContext) func piPeersCrossOnlyOneTrustedServerAndReplyToTheSameInstance() async throws {
+        _ = NSApplication.shared
+        let previous = AppDelegate.shared
+        let app = AppDelegate()
+        AppDelegate.shared = app
+        let controller = app.remoteTmuxController
+        let key = "remoteTmux.piPeerEndpoint"
+        let saved = UserDefaults.standard.object(forKey: key)
+        let host = RemoteTmuxHost(destination: "peers.test", socketName: "work")
+        let manager = TabManager(autoWelcomeIfNeeded: false, createInitialWorkspace: false)
+        let attempts = PeerAttempts()
+        let store = AgentMessageCenter.store
+        let owner = String(repeating: "a", count: 32)
+        let sibling = String(repeating: "b", count: 32)
+        defer {
+            for id in Array(controller.sessionMirrors.keys) {
+                controller.removeSessionMirror(forKey: id)?.detachObserver()
+            }
+            for workspace in manager.tabs { workspace.teardownAllPanels() }
+            UserDefaults.standard.set(saved, forKey: key)
+            AppDelegate.shared = previous
+        }
+        func attach(_ endpoint: RemoteTmuxHost, _ session: Int, _ pane: Int, _ token: String) async throws
+            -> (RemoteTmuxControlConnection, RemoteTmuxPiBridge) {
+            let workspace = manager.addWorkspace(select: false, autoWelcomeIfNeeded: false)
+            workspace.isRemoteTmuxMirror = true
+            let name = "work-\(session)"
+            let connection = RemoteTmuxControlConnection(host: endpoint, sessionName: name)
+            connection.handle(.enter)
+            let layout = RemoteTmuxLayoutNode(width: 80, height: 24, x: 0, y: 0, content: .pane(pane))
+            connection.windowsByID[session] = RemoteTmuxWindow(id: session, width: 80, height: 24, layout: layout)
+            connection.windowOrder = [session]
+            connection.publishedWindowIdByPane = [pane: session]
+            let mirror = RemoteTmuxSessionMirror(host: endpoint, sessionName: name, seededSessionId: session,
+                                                 connection: connection, tabManager: manager, workspace: workspace)
+            controller.insertSessionMirror(mirror, forKey: name)
+            mirror.piExchange = { _, request in await attempts.exchange(request) }
+            connection.handle(.subscriptionChanged(name: "cmux_agent_\(pane)",
+                value: #"{"agent":"pi","state":"idle"}"# + "|\(token)|\(token):1"))
+            let bridge = try #require(mirror.piBridges[pane])
+            await bridge.waitForExchange()
+            return (connection, bridge)
+        }
+        let (connection, sender) = try await attach(host, 1, 7, owner)
+        let id = sender.surface.uuidString
+        func send() async {
+            await attempts.choose("%8", sibling)
+            sender.invalidate()
+            await sender.waitForExchange()
+        }
+        let permission = ["destination": host.destination, "socket": "work"]
+        UserDefaults.standard.set(permission, forKey: key)
+        _ = try await attach(.init(destination: "other.test", socketName: "work"), 2, 8, sibling)
+        _ = try await attach(.init(destination: host.destination, socketName: "other"), 3, 8, sibling)
+        _ = try await attach(.init(destination: host.destination, port: 2222, socketName: "work"), 4, 8, sibling)
+        await send()
+        let (_, target) = try await attach(host, 5, 8, sibling)
+        let targetID = target.surface.uuidString
+        UserDefaults.standard.removeObject(forKey: key)
+        await send()
+        UserDefaults.standard.set(["destination": host.destination, "socket": "other"], forKey: key)
+        await send()
+        UserDefaults.standard.set(permission, forKey: key)
+        // A linked pane must not be disambiguated by an untrusted owner hint.
+        _ = try await attach(host, 6, 8, String(repeating: "c", count: 32))
+        await send()
+        controller.removeSessionMirror(forKey: "work-6")?.detachObserver()
+        #expect(store.messages(surfaceId: id).isEmpty)
+        let senderWorkspace = try #require(controller.sessionMirrors["work-1"]?.workspace?.id.uuidString)
+        let targetWorkspace = try #require(controller.sessionMirrors["work-5"]?.workspace?.id.uuidString)
+        _ = try store.setReceivingEnabled(false, scope: .workspace, id: targetWorkspace)
+        await send()
+        _ = try store.setReceivingEnabled(true, scope: .workspace, id: targetWorkspace)
+        #expect(store.messages(surfaceId: id).isEmpty)
+        await send()
+        target.invalidate()
+        await target.waitForExchange()
+        let question = try #require(store.messages(surfaceId: targetID).first)
+        #expect(question.senderWorkspaceId == senderWorkspace)
+        #expect(question.recipientWorkspaceId == targetWorkspace)
+        #expect(question.senderInstance != nil && question.recipientInstance != nil)
+        #expect(question.deliveredVia == "pi.ssh-tmux")
+        func reply(to messageID: String) async {
+            await attempts.reply(to: messageID)
+            target.invalidate()
+            await target.waitForExchange()
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+        await reply(to: question.id)
+        #expect(store.messages(surfaceId: id).count == 1)
+        UserDefaults.standard.set(permission, forKey: key)
+        await reply(to: question.id)
+        await reply(to: question.id)
+        sender.invalidate()
+        await sender.waitForExchange()
+        let response = try #require(store.messages(surfaceId: id).first { $0.inReplyTo == question.id })
+        #expect(response.threadId == question.threadId)
+        #expect(response.recipientInstance == question.senderInstance)
+        #expect(response.recipientWorkspaceId == senderWorkspace)
+        #expect(response.deliveredVia == "pi.ssh-tmux")
+        #expect(store.messages(surfaceId: id).count == 2)
+        await send()
+        target.invalidate()
+        await target.waitForExchange()
+        let second = try #require(store.messages(surfaceId: targetID).first { $0.id != question.id && $0.inReplyTo == nil })
+        connection.handle(.subscriptionChanged(name: "cmux_agent_7", value: ""))
+        connection.handle(.subscriptionChanged(name: "cmux_agent_7",
+            value: #"{"agent":"pi","state":"idle"}"# + "|\(owner)|\(owner):2"))
+        await controller.sessionMirrors["work-1"]?.piBridges[7]?.waitForExchange()
+        await reply(to: second.id)
+        #expect(store.messages(surfaceId: targetID).count == 3)
+    }
+
     private actor PeerAttempts {
+        var nextReply: String?
+        func reply(to id: String) { nextReply = id }
         var destination: (String, String)?
         var previous: RemoteTmuxPiBridge.Snapshot.Peer?
         func choose(_ pane: String, _ owner: String) { destination = (pane, owner) }
@@ -236,7 +351,12 @@ import Testing
                 }
             }
             return .init(owner: request.owner, turn: 0, completed: false, prompt: nil, answer: nil,
-                         title: nil, accepted: request.message?.id, reply: nil, peer: peer)
+                         title: nil, accepted: request.message?.id, reply: takeReply(request.pane), peer: peer)
+        }
+        private func takeReply(_ pane: String) -> RemoteTmuxPiBridge.Snapshot.Reply? {
+            guard pane == "%8", let id = nextReply else { return nil }
+            nextReply = nil
+            return .init(id: id, body: "answer")
         }
     }
 

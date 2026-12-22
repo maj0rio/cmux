@@ -179,7 +179,7 @@ function piBridge(pi, route, signal) {
   });
   if (route.reply && pi.registerTool) pi.registerTool({
     name:'cmux_message', label:'cmux',
-    description:'Start a conversation with another ready Pi in this cmux mirror. Use its tmux pane ID (%7, etc.), not a workspace or terminal ID. Use cmux_reply for replies. Never send secrets.',
+    description:'Message another ready Pi by its exact tmux pane ID (%7, etc.). Other cmux mirrors require local permission and the same SSH host and tmux server. Use cmux_reply for replies. Never send secrets.',
     parameters:{type:'object',properties:{pane:{type:'string'},body:{type:'string'}},required:['pane','body']},
     async execute(_, {pane, body}) {
       const id = peerToken;

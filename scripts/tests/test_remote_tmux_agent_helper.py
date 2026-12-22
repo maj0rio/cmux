@@ -634,6 +634,16 @@ const {createInterface} = require('node:readline');
                 step('peer ' + sibling)
                 exchange(peerToken='017803CE-B048-45CA-9F2B-A53BEFCD362E')
                 self.assertFalse(step('peer-result'))
+                # Pane IDs are server-wide. Only the Mac sees the destination
+                # mirror and may grant the cross-session send, never the helper.
+                other = tmux('new-session', '-dP', '-F', '#{pane_id}', '/bin/sleep', '60')
+                tmux('set-option', '-pt', other, '@cmux_agent_owner', REPLACEMENT_OWNER)
+                exchange(peerToken=token)
+                step('peer ' + other)
+                self.assertEqual(exchange(peerToken=token)['peer'], dict(outbound, pane=other))
+                exchange(receipt=token)
+                self.assertTrue(step('peer-result'))
+                self.assertNotIn('private', tmux('show-options', '-pt', other))
                 options = tmux('show-options', '-pt', pane)
                 self.assertNotIn('private', options)
                 self.assertNotIn('final answer', options)
