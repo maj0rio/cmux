@@ -493,6 +493,11 @@ await emit('session_shutdown');
 const {copyFileSync} = require('node:fs');
 const {createInterface} = require('node:readline');
 (async () => {
+  if (process.argv[2] === '--print') {
+    for await (const chunk of process.stdin) {}
+    console.log('Sort the catalog');
+    return;
+  }
   const file = process.argv[3];
   copyFileSync(file, file + '.mjs');
   const events = {}, messages = [], ctx = {hasUI:true, isIdle:()=>!busy};
@@ -507,9 +512,10 @@ const {createInterface} = require('node:readline');
   console.log('ready');
   for await (const cmd of createInterface({input:process.stdin})) {
     if (cmd === 'stop') break;
-    if (cmd === 'start') {
+    if (cmd === 'start' || cmd === 'followup') {
       busy = true;
-      await events.before_agent_start?.({messageType:'user',prompt:'private prompt'},ctx);
+      await events.before_agent_start?.(cmd === 'start' ? {messageType:'user',prompt:'private prompt'}
+        : {messageType:'custom',message:{content:'private agent body'}},ctx);
       await events.agent_start({},ctx);
     }
     if (cmd === 'end') {
@@ -556,7 +562,8 @@ const {createInterface} = require('node:readline');
                 owner = tmux('show-options', '-pvt', pane, '@cmux_agent_owner')
                 self.assertRegex(owner, '^[a-f0-9]{32}$')
                 def exchange(reject=False, **kwargs):
-                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False}, **kwargs)
+                    request = dict({'owner':owner,'pane':pane,'session':'$0','naming':False,
+                                    'titleScope':'work'}, **kwargs)
                     result = subprocess.run([sys.executable, helper, '--pi-exchange', name], env=env,
                                             input=json.dumps(request), text=True, capture_output=True, timeout=6)
                     if reject:
@@ -586,6 +593,25 @@ const {createInterface} = require('node:readline');
                 self.assertEqual(final['answer'], 'final answer')
                 self.assertTrue(final['completed'])
                 self.assertNotIn('secret', json.dumps(final))
+                # A second attach receives a fresh handshake, not another naming request.
+                exchange(naming=True)
+                for _ in range(20):
+                    named = exchange()
+                    if named.get('title'):
+                        break
+                self.assertEqual(named.get('title'), 'Sort the catalog')
+                step('followup')
+                step('end')
+                restored = exchange()
+                self.assertEqual(restored.get('title'), named['title'])
+                self.assertNotIn('private agent body', json.dumps(restored))
+                self.assertLess(active['submittedAt'], final['completedAt'])
+                self.assertLess(final['completedAt'], restored['completedAt'])
+                self.assertEqual(restored['titleAt'], named['titleAt'])
+                self.assertEqual(exchange()['completedAt'], restored['completedAt'])
+                # A confirmed manual rename changes the tmux session name. A
+                # fresh workspace no longer knows it used to be user-owned.
+                self.assertNotIn('title', exchange(titleScope='My workspace', naming=True))
                 step('reply')
                 self.assertEqual(exchange()['reply'], {'id':'m1', 'body':'private reply'})
                 exchange(receipt='m1')

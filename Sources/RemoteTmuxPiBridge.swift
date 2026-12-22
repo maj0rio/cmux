@@ -16,6 +16,8 @@ final class RemoteTmuxPiBridge {
         let owner: String
         let pane: String
         let session: String
+        // The real tmux session name, never a local-only workspace title.
+        let titleScope: String
         let naming: Bool
         let message: Delivery?
         let receipt: String?
@@ -42,6 +44,11 @@ final class RemoteTmuxPiBridge {
             let body: String
         }
         var peer: Peer? = nil
+        // Monotonic microseconds on the remote host. Optional for Pi processes
+        // still running an earlier helper when the mirror is reattached.
+        var submittedAt: UInt64?
+        var completedAt: UInt64?
+        var titleAt: UInt64?
 
         static func parse(_ wire: String, owner: String) -> Self? {
             guard wire.utf8.count <= 131_072,
@@ -58,6 +65,14 @@ final class RemoteTmuxPiBridge {
                   value.peer == nil || value.reply == nil else { return nil }
             return value
         }
+    }
+
+    // A turn counter orders one pane only. Each mirror merges its independent
+    // exchanges by event time, not by SSH completion order or current focus.
+    struct MetadataOrder {
+        var submission: UInt64?
+        var conversation: UInt64?
+        var title: UInt64?
     }
 
     typealias Exchange = @Sendable (RemoteTmuxHost, Request) async -> Snapshot?
@@ -145,10 +160,10 @@ final class RemoteTmuxPiBridge {
         }
     }
 
-    private func shouldName(_ workspace: Workspace) -> Bool {
-        AutomationCatalogSection().workspaceAutoNaming.value(in: .standard)
-            && workspace.effectiveCustomTitleSource != .user
-            && mirror?.preferredPiSurface == surface
+    private func allowsAutoTitle(_ workspace: Workspace) -> Bool {
+        let source = workspace.effectiveCustomTitleSource
+        return (source == nil || source == .auto)
+            && AutomationCatalogSection().workspaceAutoNaming.value(in: .standard)
     }
 
     private func synchronize() async {
@@ -178,7 +193,9 @@ final class RemoteTmuxPiBridge {
             delivery = .init(id: message.id, text: text, replyable: message.senderSurfaceId != nil)
         }
         let request = Request(owner: owner, pane: "%\(pane)", session: "$\(session)",
-                              naming: shouldName(workspace), message: delivery, receipt: receipt,
+                              titleScope: mirror.sessionName,
+                              naming: mirror.preferredPiSurface == surface && allowsAutoTitle(workspace),
+                              message: delivery, receipt: receipt,
                               peerToken: store.block(recipientSurfaceId: recipient, recipientWorkspaceId: workspaceID) == nil
                                   ? peerToken : nil)
         guard let snapshot = await exchange(mirror.host, request), isCurrent, snapshot.owner == owner else {
@@ -295,19 +312,37 @@ final class RemoteTmuxPiBridge {
             lastTurn = 0
             return
         }
+        func advance(_ time: UInt64?, past previous: inout UInt64?) -> Bool {
+            // Legacy live events still count, but replaying an undated handshake
+            // must not replace a dated preview from another pane.
+            guard let time else { return !initialSnapshot || previous == nil }
+            if let previous, time <= previous { return false }
+            previous = time
+            return true
+        }
         if lastTurn != value.turn {
-            workspace.recordSubmittedMessage(value.prompt, panelId: panelID)
             lastTurn = value.turn
+            if let prompt = value.prompt, !prompt.isEmpty,
+               advance(value.submittedAt, past: &mirror.piMetadata.submission) {
+                let updatePreview = advance(value.submittedAt, past: &mirror.piMetadata.conversation)
+                workspace.recordSubmittedMessage(prompt, panelId: panelID, updateConversation: updatePreview)
+            }
         }
         if value.completed && lastCompletion != value.turn {
             lastCompletion = value.turn
-            workspace.recordConversationMessage(value.answer)
+            if let answer = value.answer, !answer.isEmpty,
+               advance(value.completedAt, past: &mirror.piMetadata.conversation) {
+                workspace.recordConversationMessage(answer)
+            }
             if !initialSnapshot, let text = value.answer, !text.isEmpty {
                 mirror.deliverPaneNotification(paneId: pane, title: "Pi", body: text)
             }
         }
-        if shouldName(workspace), let title = value.title, title != lastTitle, !title.isEmpty,
-           title.rangeOfCharacter(from: .controlCharacters) == nil {
+        // Only the preferred pane can request a name. On reattach that pane
+        // may have lost focus since generating the last workspace title.
+        if let title = value.title, !title.isEmpty, title.rangeOfCharacter(from: .controlCharacters) == nil,
+           (initialSnapshot || mirror.preferredPiSurface == surface), allowsAutoTitle(workspace),
+           (value.titleAt != nil || title != lastTitle), advance(value.titleAt, past: &mirror.piMetadata.title) {
             workspace.owningTabManager?.setCustomTitle(tabId: workspace.id, title: title, source: .auto,
                                                        propagateToRemoteTmux: false, propagateToCloud: false)
             lastTitle = title

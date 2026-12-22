@@ -7117,9 +7117,10 @@ final class Workspace: Identifiable, ObservableObject, FilePreviewTabMetadataHos
     /// only the workspace-level fields, so callers without surface routing keep
     /// their previous behaviour.
     @discardableResult
-    func recordSubmittedMessage(_ message: String?, panelId: UUID? = nil) -> Bool {
+    func recordSubmittedMessage(_ message: String?, panelId: UUID? = nil, updateConversation: Bool = true) -> Bool {
         guard let preview = Self.conversationMessagePreview(from: message) else { return false }
-        _ = recordConversationMessage(preview)
+        // A remote panel's newest prompt can predate an already displayed reply.
+        if updateConversation { recordConversationMessage(preview) }
         let submittedAt = Date()
         latestSubmittedMessage = preview
         latestSubmittedAt = submittedAt
