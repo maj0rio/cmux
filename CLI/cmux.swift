@@ -39363,16 +39363,15 @@ export default {
                 requireLiveProcess: requireLiveProcessForSessionChecks
             )) == true
         }
-        func hasOtherRunningSession(workspaceId: String) -> Bool {
-            (try? store.hasRunningSession(
+        func setIdleStatusUnlessAnotherSessionIsRunning(workspaceId: String, surfaceId: String) {
+            // Pi reports per panel. The sidebar aggregates live panels; skipping this
+            // panel's Idle would leave its old Running badge behind when a sibling exits.
+            if (try? store.hasRunningSession(
                 workspaceId: workspaceId,
-                surfaceId: nil,
+                surfaceId: def.name == "pi" ? surfaceId : nil,
                 excludingSessionId: sessionId,
                 requireLiveProcess: requireLiveProcessForSessionChecks
-            )) == true
-        }
-        func setIdleStatusUnlessAnotherSessionIsRunning(workspaceId: String, surfaceId: String) {
-            if hasOtherRunningSession(workspaceId: workspaceId) {
+            )) == true {
 #if DEBUG
                 agentHookDebugLog(
                     "agentHook.status.keepRunning agent=\(def.name) session=\(agentHookDebugShort(sessionId)) workspace=\(agentHookDebugShort(workspaceId)) surface=\(agentHookDebugShort(surfaceId))",
@@ -40301,7 +40300,8 @@ export default {
                         launchCommand: resumeLaunchCommand,
                         agentLifecycle: .unknown,
                         hookEventName: persistedHookEventName,
-                        runtimeStatus: suppressVisibleMutations ? nil : .running,
+                        // Pi emits session-start even on an idle restore. Only prompt-submit starts work.
+                        runtimeStatus: suppressVisibleMutations || def.name == "pi" ? nil : .running,
                         updateRuntimeStatus: !suppressVisibleMutations,
                         title: input.title,
                         supersedesSameProcessSession: def.name == "omp"

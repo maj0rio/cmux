@@ -545,32 +545,6 @@ struct WorkspaceSidebarObservationTests {
         )
     }
 
-    @Test func closingRunningPiHelperRevealsSettledMainPanel() throws {
-        let workspace = Workspace()
-        let main = try #require(workspace.focusedPanelId)
-        let helper = try #require(
-            workspace.newTerminalSplit(from: main, orientation: .horizontal, focus: false)?.id
-        )
-        workspace.recordAgentPID(key: "pi.main", pid: 12_405, panelId: main, refreshPorts: false)
-        workspace.recordAgentPID(key: "pi.helper", pid: 12_406, panelId: helper, refreshPorts: false)
-        workspace.setAgentLifecycle(key: "pi", panelId: helper, lifecycle: .running)
-        workspace.setStatusEntry(
-            SidebarStatusEntry(key: "pi", value: "Running", timestamp: Date(timeIntervalSince1970: 1_000)),
-            key: "pi", panelId: helper
-        )
-        workspace.setAgentLifecycle(key: "pi", panelId: main, lifecycle: .idle)
-        workspace.setStatusEntry(
-            SidebarStatusEntry(key: "pi", value: "Idle", timestamp: Date(timeIntervalSince1970: 2_000)),
-            key: "pi", panelId: main
-        )
-        #expect(workspace.taskStatusSignals().anyAgentRunning)
-        #expect(workspace.sidebarStatusEntriesInDisplayOrder().first { $0.key == "pi" }?.value == "Running")
-
-        #expect(workspace.closePanel(helper, force: true))
-        #expect(!workspace.taskStatusSignals().anyAgentRunning)
-        #expect(workspace.sidebarStatusEntriesInDisplayOrder().first { $0.key == "pi" }?.value == "Idle")
-    }
-
     /// Across different agents, an active turn sorts first even when another
     /// agent is waiting on the person and reported more recently.
     @Test func needsInputStatusSortsAheadOfNewerEntries() throws {

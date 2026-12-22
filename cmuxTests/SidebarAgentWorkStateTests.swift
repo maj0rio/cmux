@@ -55,6 +55,26 @@ struct SidebarAgentWorkStateTests {
 
     // MARK: Resolution
 
+    @Test func closingRunningPiHelperRevealsSettledMainPanel() throws {
+        let workspace = Workspace()
+        let main = try #require(workspace.focusedPanelId)
+        let helper = try #require(
+            workspace.newTerminalSplit(from: main, orientation: .horizontal, focus: false)?.id
+        )
+        workspace.recordAgentPID(key: "pi.main", pid: 12_405, panelId: main, refreshPorts: false)
+        workspace.recordAgentPID(key: "pi.helper", pid: 12_406, panelId: helper, refreshPorts: false)
+        workspace.setAgentLifecycle(key: "pi", panelId: helper, lifecycle: .running)
+        workspace.setStatusEntry(Self.entry("pi", "Running", workState: nil), key: "pi", panelId: helper)
+        workspace.setAgentLifecycle(key: "pi", panelId: main, lifecycle: .idle)
+        workspace.setStatusEntry(Self.entry("pi", "Idle", workState: nil), key: "pi", panelId: main)
+        #expect(workspace.taskStatusSignals().anyAgentRunning)
+        #expect(workspace.sidebarStatusEntriesInDisplayOrder().first { $0.key == "pi" }?.value == "Running")
+
+        #expect(workspace.closePanel(helper, force: true))
+        #expect(!workspace.taskStatusSignals().anyAgentRunning)
+        #expect(workspace.sidebarStatusEntriesInDisplayOrder().first { $0.key == "pi" }?.value == "Idle")
+    }
+
     @Test
     func subagentsOutranksRunning() {
         let glyph = Glyph.resolve(Glyph.Input(
