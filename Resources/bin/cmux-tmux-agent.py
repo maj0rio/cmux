@@ -44,7 +44,7 @@ function piBridge(pi, route, signal) {
   // All panes in one mirror share the host monotonic clock. Use integer
   // microseconds so the private JSON exchange never rounds nanoseconds.
   const now = () => Number(process.hrtime.bigint() / 1000n);
-  let submittedAt, completedAt, titleAt, lastUserTurn;
+  let submittedAt, completedAt, titleAt, lastUserTurn, titleScope;
   const preview = (value) => typeof value === 'string'
     ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 512) : undefined;
   const remember = (set, id) => {
@@ -112,9 +112,13 @@ function piBridge(pi, route, signal) {
         if (replyable) remember(replies, id);
       }
     }
-    if (request.naming === true) nameTurn();
+    // A user rename propagates to tmux. Don't cover the new session name
+    // with an old generated one when a fresh mirror has no title provenance.
+    titleScope ??= request.titleScope;
+    const sameName = titleScope === request.titleScope;
+    if (sameName && request.naming === true) nameTurn();
     return {owner:route.owner, turn, prompt, answer:completed ? answer : undefined,
-      completed, title, submittedAt, completedAt, titleAt,
+      completed, title:sameName ? title : undefined, submittedAt, completedAt, titleAt,
       accepted:message?.id, reply:pending?.reply, peer:pending?.peer};
   };
   const listen = async () => {

@@ -16,6 +16,8 @@ final class RemoteTmuxPiBridge {
         let owner: String
         let pane: String
         let session: String
+        // The real tmux session name, never a local-only workspace title.
+        let titleScope: String
         let naming: Bool
         let message: Delivery?
         let receipt: String?
@@ -191,6 +193,7 @@ final class RemoteTmuxPiBridge {
             delivery = .init(id: message.id, text: text, replyable: message.senderSurfaceId != nil)
         }
         let request = Request(owner: owner, pane: "%\(pane)", session: "$\(session)",
+                              titleScope: mirror.sessionName,
                               naming: mirror.preferredPiSurface == surface && allowsAutoTitle(workspace),
                               message: delivery, receipt: receipt,
                               peerToken: store.block(recipientSurfaceId: recipient, recipientWorkspaceId: workspaceID) == nil
