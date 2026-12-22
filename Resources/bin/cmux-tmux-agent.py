@@ -41,6 +41,10 @@ function piBridge(pi, route, signal) {
   const seen = new Set(), replies = new Set();
   let server, active = false, turn = 0, prompt, answer, title, pending, naming, peerToken;
   let completed = false, namedTurn = 0, previousName = 0;
+  // All panes in one mirror share the host monotonic clock. Use integer
+  // microseconds so the private JSON exchange never rounds nanoseconds.
+  const now = () => Number(process.hrtime.bigint() / 1000n);
+  let submittedAt, completedAt, titleAt, lastUserTurn;
   const preview = (value) => typeof value === 'string'
     ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 512) : undefined;
   const remember = (set, id) => {
@@ -51,7 +55,7 @@ function piBridge(pi, route, signal) {
     if (!prompt || !completed || namedTurn === turn || naming || Date.now()-previousName < 60000) return;
     namedTurn = turn;
     previousName = Date.now();
-    const generation = turn;
+    const generation = turn, basedOn = completedAt;
     // Never run an agent on the Mac at the direction of a remote host. This
     // opt-in pass runs the remote Pi without tools, extensions or project files.
     naming = execFile('pi', ['--print','--no-tools','--no-session','--no-extensions','--no-skills',
@@ -59,10 +63,11 @@ function piBridge(pi, route, signal) {
       {cwd:'/', timeout:30000, maxBuffer:4096, env:{...process.env, CMUX_PI_HOOKS_DISABLED:'1'}},
       (err, output) => {
         naming = undefined;
-        if (err || !active || generation !== turn || !completed) return;
+        if (err || !active || generation !== lastUserTurn) return;
         const candidate = preview(output);
         if (candidate && candidate.length <= 80 && !output.trim().includes('\n')) {
           title = candidate;
+          titleAt = basedOn;
           signal();
         }
       });
@@ -109,7 +114,8 @@ function piBridge(pi, route, signal) {
     }
     if (request.naming === true) nameTurn();
     return {owner:route.owner, turn, prompt, answer:completed ? answer : undefined,
-      completed, title, accepted:message?.id, reply:pending?.reply, peer:pending?.peer};
+      completed, title, submittedAt, completedAt, titleAt,
+      accepted:message?.id, reply:pending?.reply, peer:pending?.peer};
   };
   const listen = async () => {
     try { mkdirSync(dir, {mode:0o700}); } catch { return; }
@@ -141,7 +147,11 @@ function piBridge(pi, route, signal) {
     if (!active) return;
     turn++;
     prompt = preview(event.prompt);
-    answer = title = undefined;
+    submittedAt = prompt ? now() : undefined;
+    if (prompt) lastUserTurn = turn;
+    // Keep the last generated title until replaced. Inbox turns have no user
+    // prompt, and the next attach may be the first time a mirror sees it.
+    answer = completedAt = undefined;
     completed = false;
     signal();
   });
@@ -183,7 +193,12 @@ function piBridge(pi, route, signal) {
   });
   return {
     listen,
-    settle() { if (active && turn) {completed = true; signal();} },
+    settle() {
+      if (!active || !turn || completed) return;
+      completedAt = now();
+      completed = true;
+      signal();
+    },
     close() {
       active = false;
       finish(false);

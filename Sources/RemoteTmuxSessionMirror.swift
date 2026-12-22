@@ -161,6 +161,7 @@ final class RemoteTmuxSessionMirror: RemoteTmuxControlPaneMutationOwner {
     private let agentStatusProjector = RemoteTmuxAgentStatusProjector()
     private(set) var piBridges: [Int: RemoteTmuxPiBridge] = [:]
     var piExchange: RemoteTmuxPiBridge.Exchange = RemoteTmuxPiBridge.fetch
+    var piMetadata = RemoteTmuxPiBridge.MetadataOrder()
     private var pendingExplicitFocusWindowId: Int?
     private var observerToken: UUID?
     private var paneInputForwarder: RemoteTmuxPaneInputForwarder?
@@ -580,6 +581,7 @@ final class RemoteTmuxSessionMirror: RemoteTmuxControlPaneMutationOwner {
     private func clearAgentStatus() {
         for bridge in piBridges.values { bridge.stop() }
         piBridges.removeAll()
+        piMetadata = .init()
         guard let workspace else { return }
         agentStatusProjector.reconcile(statuses: [:], panelByPane: [:], workspace: workspace)
     }
