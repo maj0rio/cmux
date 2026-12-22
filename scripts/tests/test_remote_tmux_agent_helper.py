@@ -631,7 +631,30 @@ const {createInterface} = require('node:readline');
         self.assertFalse(namespace["session_launch"]("codex", ["mcp", "list"]))
         self.assertTrue(namespace["session_launch"]("codex", ["exec", "hello"]))
 
-    def test_managed_bash_and_zsh_keep_interactive_startup(self):
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "bash is required for interactive startup")
+    def test_managed_bash_runs_login_and_bashrc_before_resolving_pi(self):
+        shim = self._installed_pi()
+        directory = shim.parent.parent
+        home = self.root / "home"
+        local_bin = home / ".local/bin"
+        local_bin.mkdir()
+        for name in ("pi", "tmux"):
+            shutil.copy2(self.bin / name, local_bin / name)
+        (home / ".bash_profile").write_text("export STARTUP=login\n")
+        (home / ".bashrc").write_text(
+            'STARTUP="$STARTUP:rc"\n'
+            'export PATH="$HOME/.local/bin:$PATH"\n'
+            'return 0\n'
+        )
+        result = self._run(
+            str(directory / "agent.py"), "--shell", "/bin/bash", executable=sys.executable,
+            input_text='echo "$STARTUP"\ncommand -v pi\n[[ $STARTUP = login:rc ]] && exec pi hello\nexit 1\n',
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout.splitlines()[-2:], ["login:rc", str(shim)])
+        self.assertEqual(json.loads(self.provider_log.read_text()), ["-e", str(directory / "pi-status.ts"), "hello"])
+
+    def test_managed_zsh_keeps_interactive_startup(self):
         module_source = HELPER.read_text()
         calls = []
 
@@ -649,16 +672,12 @@ const {createInterface} = require('node:readline');
         namespace = {"__name__": "cmux_tmux_agent_test", "__file__": str(HELPER)}
         exec(compile(module_source, str(HELPER), "exec"), namespace)
         namespace["os"] = FakeOS
-        for shell in ("/bin/bash", "/bin/zsh"):
-            with self.assertRaises(ExecCalled):
-                namespace["shell_launch"](shell)
+        with self.assertRaises(ExecCalled):
+            namespace["shell_launch"]("/bin/zsh")
 
-        self.assertEqual(calls[0][1][:2], ["/bin/bash", "-lic"])
-        self.assertIn("exec /bin/bash -i", calls[0][1][2])
-        self.assertNotIn("--norc", calls[0][1][2])
-        self.assertEqual(calls[1][1][:2], ["/bin/zsh", "-lic"])
-        self.assertIn("exec /bin/zsh -i", calls[1][1][2])
-        self.assertNotIn("-f", calls[1][1][2])
+        self.assertEqual(calls[0][1][:2], ["/bin/zsh", "-lic"])
+        self.assertIn("exec /bin/zsh -i", calls[0][1][2])
+        self.assertNotIn("-f", calls[0][1][2])
 
 
 if __name__ == "__main__":
