@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     env:
-      SOURCE_SHA: e879fe20384ddb4d8788e9117cc4ab02b5f042af
+      SOURCE_SHA: 43aca7cdceefb37b3d07375e373efb968b4c9717
       CMUX_DEV_BACKEND_MODE: local
       CMUX_SKIP_ZIG_BUILD: "1"
       CMUX_GHOSTTYKIT_PREPROVISIONED: "1"
@@ -177,4 +177,4 @@ jobs:
           path: ${{ runner.temp }}/output/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          retention-days: 7
