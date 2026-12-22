@@ -12,6 +12,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 EVENTS = {
@@ -422,6 +423,12 @@ def install(session, encoded):
         shim.chmod(0o700)
     integration = directory / 'init.sh'
     integration.write_text('export PATH=' + shlex.quote(str(bin_dir)) + ':"$PATH"\n')
+    # The final interactive Bash may reorder PATH in ~/.bashrc. Run it first,
+    # then source this version's integration, not the last mirror's stable path.
+    with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as rc:
+        rc.write('if [[ -n ${HOME:-} && -f "$HOME/.bashrc" && -r "$HOME/.bashrc" ]]; then . "$HOME/.bashrc"; fi\n')
+        rc.write('. ' + shlex.quote(str(integration)) + '\n')
+    os.replace(rc.name, directory / 'bashrc')
     # Existing shells can source this stable path without changing startup files.
     stable = directory.parent / 'init.sh'
     stable.write_text('. ' + shlex.quote(str(integration)) + '\n')
@@ -487,12 +494,12 @@ def source_existing_shells(context, session, shell, stable, bin_dir):
 def shell_launch(shell):
     directory = Path(__file__).resolve().parent
     shim_dir = directory / 'bin' if (directory / 'bin').is_dir() else directory
-    integration = '. ' + shlex.quote(str(directory / 'init.sh'))
     name = Path(shell).name
     if name == 'bash':
-        command = integration + '; exec ' + shlex.join([shell, '-i'])
+        command = 'exec ' + shlex.join([shell, '--rcfile', str(directory / 'bashrc'), '-i'])
         os.execv(shell, [shell, '-lic', command])
     if name == 'zsh':
+        integration = '. ' + shlex.quote(str(directory / 'init.sh'))
         command = integration + '; exec ' + shlex.join([shell, '-i'])
         os.execv(shell, [shell, '-lic', command])
     if name == 'fish':

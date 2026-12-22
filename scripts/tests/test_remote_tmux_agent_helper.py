@@ -652,7 +652,22 @@ const {createInterface} = require('node:readline');
         )
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(result.stdout.splitlines()[-2:], ["login:rc", str(shim)])
-        self.assertEqual(json.loads(self.provider_log.read_text()), ["-e", str(directory / "pi-status.ts"), "hello"])
+        self.assertEqual(json.loads(self.provider_log.read_text()), ["-e", str(directory.resolve() / "pi-status.ts"), "hello"])
+
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "bash is required for interactive startup")
+    def test_managed_bash_without_user_rc_stays_on_its_own_mirror_version(self):
+        self.root = self.root / "quoted ' $HOME"
+        self.root.mkdir()
+        shim = self._installed_pi()
+        directory = shim.parent.parent
+        # A later attachment can redirect the unversioned init.sh to another helper.
+        (directory.parent / "init.sh").write_text("exit 42\n")
+        result = self._run(
+            str(directory / "agent.py"), "--shell", "/bin/bash", executable=sys.executable,
+            input_text="command -v pi\nexit\n",
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stdout.splitlines()[-1], str(shim))
 
     def test_managed_zsh_keeps_interactive_startup(self):
         module_source = HELPER.read_text()
