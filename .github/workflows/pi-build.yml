@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     env:
-      SOURCE_SHA: 43aca7cdceefb37b3d07375e373efb968b4c9717
+      SOURCE_SHA: 3a759f9d52e78f624d96e2c5f2533ac4c1fb6cb6
       CMUX_DEV_BACKEND_MODE: local
       CMUX_SKIP_ZIG_BUILD: "1"
       CMUX_GHOSTTYKIT_PREPROVISIONED: "1"
@@ -167,6 +167,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSEnvironment:CMUX_SOCKET_MODE' "$plist")" = cmuxOnly
           codesign --force --sign - --timestamp=none --generate-entitlement-der "$app"
           codesign --verify --strict --verbose=2 "$app"
+          CMUX_CLI_BIN="$app/Contents/Resources/bin/cmux" python3 -B tests/test_pi_hook_status.py -v
           mkdir -p "$RUNNER_TEMP/output"
           cd "$RUNNER_TEMP/output"
           ditto -c -k --sequesterRsrc --keepParent "$app" cmux-pinative.zip
