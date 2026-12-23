@@ -2234,11 +2234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func deferTerminateForOwnedCleanupAndFreshSnapshot(reason: String) -> Bool {
         let markedForKill = remoteTmuxController.windowsMarkedForKillOnClose()
+        if !isAwaitingTerminateCleanup { remoteTmuxController.rememberForRelaunch(in: self, excluding: markedForKill) }
         let simulatorCleanupTasks = SimulatorPanel.beginApplicationTerminationCleanup()
         let hasSudoApprovalRuntime = sudoApprovalCoordinator?.requiresShutdown == true
-        // A mirror that owes tmux a goodbye is owned cleanup too. Without this the app can quit
-        // with the deferred phase never running, and the remote half keeps the tmux client —
-        // along with the per-window size claims that pin those windows for everyone else.
+        // A mirror owes tmux a goodbye to release the remote client and its window size claims.
         let mirrorsOwingDetach = remoteTmuxController.connectionsOwingDeliberateDetach.count
         let hasOwnedRuntimeCleanup = !markedForKill.isEmpty
             || !simulatorCleanupTasks.isEmpty
@@ -4213,6 +4212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         AgentJournalLifecycleCenter.shared.noteStartupReplayReady()
         if !isManualReopen {
             scheduleAgentSessionRecoveryAfterUncleanLaunchIfNeeded()
+            if !previousSessionLaunchWasUnclean { remoteTmuxController.restoreOnLaunch(in: self) }
         }
         startupSessionSnapshot = nil
         let wasApplyingSessionRestore = isApplyingSessionRestore

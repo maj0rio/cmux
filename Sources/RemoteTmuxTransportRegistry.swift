@@ -99,9 +99,10 @@ enum RemoteTmuxTransportKind: String, Sendable, Equatable, CaseIterable {
 /// and attach-or-create at an explicit size. Every transport builds its remote command from the
 /// same token list here, so the shapes cannot drift apart between profiles.
 enum RemoteTmuxControlAttachMode: Sendable, Equatable, Hashable {
-    /// `attach-session -t <name>`: the session has to exist. Every reconnect uses this, so a
-    /// session killed during an outage ends the connection instead of being silently recreated.
+    /// Reconnect only to an existing session, never recreate one killed during an outage.
     case attach
+    /// On relaunch, a reclaimed or prefix-matching name must not select a different session.
+    case attachById(Int)
     /// `new-session -A -s <name>`: attach when it exists, create it otherwise.
     case attachOrCreate
     /// `new-session -A -s <name> -x <cols> -y <rows>`: attach or create at an explicit size.
@@ -111,11 +112,8 @@ enum RemoteTmuxControlAttachMode: Sendable, Equatable, Hashable {
     /// `refresh-client -C` lands.
     case attachOrCreateSized(columns: Int, rows: Int)
 
-    /// The mode a caller's `createIfMissing` flag means, so the socket boundary's length check
-    /// and the connection that spawns the command cannot measure different shapes. They did:
-    /// the boundary checked `.attach` while `create: true` built the longer `new-session -A -s`,
-    /// and an 890-byte name passed the boundary's 890-byte bound before `spawnProcess` computed
-    /// 929 against a 928-byte budget and threw `launchFailed`.
+    /// The socket length check and the actual command must use the same mode:
+    /// `new-session -A -s` needs a larger budget than `attach-session -t`.
     static func forCreateIfMissing(_ createIfMissing: Bool) -> RemoteTmuxControlAttachMode {
         createIfMissing ? .attachOrCreate : .attach
     }
@@ -128,6 +126,8 @@ enum RemoteTmuxControlAttachMode: Sendable, Equatable, Hashable {
         switch self {
         case .attach:
             return ["-CC", "attach-session", "-t", sessionName]
+        case .attachById(let id):
+            return ["-CC", "attach-session", "-t", "$\(id)"]
         case .attachOrCreate:
             return ["-CC", "new-session", "-A", "-s", sessionName]
         case let .attachOrCreateSized(columns, rows):

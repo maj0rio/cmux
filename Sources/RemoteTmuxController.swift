@@ -153,7 +153,8 @@ final class RemoteTmuxController {
     func attach(
         host: RemoteTmuxHost,
         sessionName: String,
-        createIfMissing: Bool = false
+        createIfMissing: Bool = false,
+        pinnedSessionId: Int? = nil
     ) throws -> RemoteTmuxControlConnection {
         try refuseARouteTheLiveConnectionDoesNotUse(host)
         let key = Self.connectionKey(host: host, sessionName: sessionName)
@@ -167,11 +168,9 @@ final class RemoteTmuxController {
         let connection = RemoteTmuxControlConnection(
             host: host,
             sessionName: sessionName,
-            attachMode: .forCreateIfMissing(createIfMissing)
+            attachMode: pinnedSessionId.map(RemoteTmuxControlAttachMode.attachById) ?? .forCreateIfMissing(createIfMissing)
         )
-        // Insert only after a successful launch, so a failed `start()` never
-        // leaves a dead (never-started, `exited == false`) connection that a
-        // later attach would wrongly reuse.
+        // Cache only after a successful launch; a failed start leaves `exited == false`.
         try connection.start()
         cacheConnection(connection, key: key)
         return connection
@@ -459,7 +458,8 @@ final class RemoteTmuxController {
         sessionId: Int? = nil,
         into tabManager: TabManager,
         customTitle: String? = nil,
-        select: Bool = false
+        select: Bool = false,
+        restoring: Bool = false
     ) throws -> Bool {
         let key = Self.connectionKey(host: host, sessionName: sessionName)
         guard sessionMirrors[key] == nil else { return false }
@@ -469,7 +469,7 @@ final class RemoteTmuxController {
         // creating the workspace, so a failed connection doesn't leave an
         // orphaned empty mirror workspace in the sidebar.
         guard try tabManager.acquireOptionalWorkspaceIfActive({ () throws -> RemoteTmuxSessionMirror? in
-            let connection = try attach(host: host, sessionName: sessionName)
+            let connection = try attach(host: host, sessionName: sessionName, pinnedSessionId: restoring ? sessionId : nil)
             guard let mirror = createMirrorWorkspace(
                 host: host,
                 sessionName: sessionName,
