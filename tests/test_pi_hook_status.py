@@ -25,16 +25,16 @@ class PiHookStatusTests(unittest.TestCase):
         state = json.loads((self.root / "pi-hook-sessions.json").read_text())
         return state["sessions"][session]
 
-    def hook(self, session, panel, action, **extra):
+    def hook(self, session, panel, action, *, pid=None, suppress_nested=False, **extra):
         socket = self.root / "test.sock"
         env = cli_environment(
             socket, home=self.root, CMUX_AGENT_HOOK_STATE_DIR=str(self.root),
             CMUX_WORKSPACE_ID=FAKE_WORKSPACE_ID, CMUX_SURFACE_ID=panel,
-            CMUX_PI_PID=str(os.getpid()), CMUX_SUPPRESS_SUBAGENT_NOTIFICATIONS="0",
+            CMUX_PI_PID=str(pid or os.getpid()), CMUX_SUPPRESS_SUBAGENT_NOTIFICATIONS=str(int(suppress_nested)),
         )
         payload = {"session_id": session, "cwd": str(self.root), **extra}
         if action != "session-start":
-            payload["turn_id"] = session + "-turn"
+            payload.setdefault("turn_id", session + "-turn")
         with FakeCmuxSocket(socket, None, self.surfaces, surface_delivery_target=(FAKE_WORKSPACE_ID, panel)) as server:
             result = subprocess.run(
                 [os.environ["CMUX_CLI_BIN"], "--socket", str(socket), "hooks", "pi",
@@ -59,6 +59,26 @@ class PiHookStatusTests(unittest.TestCase):
         restored = self.record("restored")
         self.assertEqual(restored["surfaceId"], HELPER)
         self.assertNotEqual(restored.get("runtimeStatus"), "running")
+
+    def test_first_prompt_after_interrupted_pi_relaunch_is_not_nested(self):
+        with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as owner:
+            self.hook("resume", FAKE_SURFACE_ID, "session-start", pid=owner.pid)
+            self.hook("resume", FAKE_SURFACE_ID, "prompt-submit", pid=owner.pid, prompt="first")
+            self.assertEqual(self.record("resume")["pid"], owner.pid)
+            self.assertEqual(self.record("resume")["activePromptDepth"], 1)
+        self.hook("resume", FAKE_SURFACE_ID, "session-start")
+        statuses = self.hook("resume", FAKE_SURFACE_ID, "prompt-submit", prompt="next",
+                             turn_id="second", suppress_nested=True)
+        self.assertIn("Running", statuses)
+        self.assertEqual(self.record("resume")["activePromptDepth"], 1)
+        self.assertIn("Idle", self.hook("resume", FAKE_SURFACE_ID, "stop", turn_id="second",
+                                      last_assistant_message="Done", suppress_nested=True))
+        self.assertFalse(self.record("resume").get("activePromptDepth"))
+
+    def test_repeat_session_start_does_not_forget_a_live_turn(self):
+        self.prompt("active", FAKE_SURFACE_ID)
+        self.hook("active", FAKE_SURFACE_ID, "session-start")
+        self.assertEqual(self.record("active")["activePromptDepth"], 1)
 
     def test_finishing_while_helper_runs_settles_only_own_panel(self):
         self.prompt("main", FAKE_SURFACE_ID)
