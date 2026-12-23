@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     env:
-      SOURCE_SHA: 3a759f9d52e78f624d96e2c5f2533ac4c1fb6cb6
+      SOURCE_SHA: b4f5bcbae33c8d6f5f9a623a7b9669b1d524d5e2
       CMUX_DEV_BACKEND_MODE: local
       CMUX_SKIP_ZIG_BUILD: "1"
       CMUX_GHOSTTYKIT_PREPROVISIONED: "1"
