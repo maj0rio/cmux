@@ -69,6 +69,38 @@ import Testing
         #expect(workspace.isRemoteTmuxMirror)
     }
 
+    @Test func relaunchRestoresOnlySavedMirrorsToTheOriginalGroup() throws {
+        let harness = try Harness()
+        defer { harness.tearDown() }
+        let manager = harness.manager
+        let group = try #require(manager.createWorkspaceGroup(name: "Remote", selectAnchor: false))
+        _ = manager.setWorkspaceGroupPinned(groupId: group, isPinned: true)
+        let host = RemoteTmuxHost(destination: "relaunch.test")
+        let controller = harness.controller
+        harness.cacheConnection(host: host, session: "old")
+        #expect(try controller.mirrorSession(
+            host: host, sessionName: "old", sessionId: 7, into: manager, customTitle: "Investigation"
+        ))
+        let original = try #require(controller.sessionMirror(host: host, sessionName: "old")?.workspace)
+        manager.addWorkspaceToGroup(workspaceId: original.id, groupId: group)
+        let plan = controller.relaunchPlan(host: host, managers: [manager])
+        let saved = try JSONEncoder().encode(plan)
+        controller.detach(host: host, sessionName: "old")
+        let selection = manager.selectedTabId
+        let decoded = try JSONDecoder().decode(RemoteTmuxRelaunch.self, from: saved)
+        let rows = "$7:\(original.id):renamed session\r\n$8:\(UUID()):unrelated\r\n"
+        harness.cacheConnection(host: host, session: "renamed session")
+        for _ in 0..<2 {
+            controller.restoreMirrors(decoded, listing: rows, host: host, managers: [manager])
+        }
+        let restored = manager.tabs.filter(\.isRemoteTmuxMirror)
+        #expect(restored.count == 1)
+        #expect(restored.first?.customTitle == "Investigation")
+        #expect(restored.first?.groupId == group)
+        #expect(manager.selectedTabId == selection)
+        #expect(decoded.matches(listing: "$7:\(UUID()):old\n$8:\(original.id):old").isEmpty)
+    }
+
     @Test func existingMirrorLocationWinsOverSecondRequestedManager() throws {
         let harness = try Harness()
         let secondWindowId = harness.appDelegate.createMainWindow()
