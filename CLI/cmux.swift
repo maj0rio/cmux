@@ -1454,6 +1454,7 @@ final class ClaudeHookSessionStore {
         turnId: String? = nil,
         allowsNewSessionReplacement: Bool = false,
         supersedesSameProcessSession: Bool = false,
+        reclaimAbandonedPiTurns: Bool = false,
         deadline: Date? = nil
     ) throws -> [ClaudeHookSessionRecord] {
         let normalized = normalizeSessionId(sessionId)
@@ -1464,30 +1465,16 @@ final class ClaudeHookSessionStore {
             let previousHadPending = state.sessions[normalized].map {
                 hasUnexpiredCursorShellApproval($0, now: now)
             } ?? false
-            var record = state.sessions[normalized] ?? ClaudeHookSessionRecord(
-                sessionId: normalized,
-                workspaceId: workspaceId,
-                surfaceId: surfaceId,
-                cwd: nil,
-                transcriptPath: nil,
-                pid: nil,
-                launchCommand: nil,
-                isRestorable: nil,
-                agentLifecycle: nil,
-                lastSubtitle: nil,
-                lastBody: nil,
-                lastNotificationStatus: nil,
-                lastEmittedNotificationFingerprint: nil,
-                lastEmittedNotificationAt: nil,
-                runtimeStatus: nil,
-                activePromptDepth: nil,
-                activePromptTurnId: nil,
-                activePromptTurnIds: nil,
-                lastPromptTurnId: nil,
-                terminalPromptTurnIds: nil,
-                startedAt: now,
-                updatedAt: now
+            var record = makeSessionRecord(
+                state: state, sessionId: normalized, workspaceId: workspaceId, surfaceId: surfaceId, now: now
             )
+            // Inspect the previous owner under the store lock, before update replaces its PID.
+            // Otherwise a quit without Stop makes every subsequent Pi prompt look nested.
+            if reclaimAbandonedPiTurns, let pid, pid > 0,
+               !CodexSessionTurnOwnerAdmission.recordedTurnOwnerMayStillBeAlive(record) {
+                markPromptTurnsTerminal(activePromptTurnStack(from: record), on: &record)
+                clearSessionStartTurnState(on: &record)
+            }
             update(
                 &record,
                 workspaceId: workspaceId,
@@ -1738,7 +1725,7 @@ final class ClaudeHookSessionStore {
             if codexSessionStartIsStale(record, incomingPID: pid) {
                 return false
             }
-            clearCodexSessionStartTurnState(on: &record)
+            clearSessionStartTurnState(on: &record)
             update(
                 &record,
                 workspaceId: workspaceId,
@@ -1973,7 +1960,7 @@ final class ClaudeHookSessionStore {
         return incomingPID == existingPID
     }
 
-    private func clearCodexSessionStartTurnState(on record: inout ClaudeHookSessionRecord) {
+    private func clearSessionStartTurnState(on record: inout ClaudeHookSessionRecord) {
         record.activePromptDepth = nil
         record.activePromptTurnId = nil
         record.activePromptTurnIds = nil
@@ -40304,7 +40291,8 @@ export default {
                         runtimeStatus: suppressVisibleMutations || def.name == "pi" ? nil : .running,
                         updateRuntimeStatus: !suppressVisibleMutations,
                         title: input.title,
-                        supersedesSameProcessSession: def.name == "omp"
+                        supersedesSameProcessSession: def.name == "omp",
+                        reclaimAbandonedPiTurns: def.name == "pi" && !relayOrigin && !suppressVisibleMutations
                     )) ?? []
                     acceptedSessionStart = true
                 }
