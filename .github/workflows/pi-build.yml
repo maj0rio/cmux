@@ -26,6 +26,28 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           CMUX_CI_MAX_MACOS_SDK_MAJOR=26 ./scripts/select-ci-xcode.sh
+      - name: Check tmux mirror recovery without an SSH connection
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+          let marker = UUID()
+          let original = RemoteTmuxRelaunch(hostHash: "fixture", items: [
+              .init(localAnchor: UUID(), workspaceId: marker, sessionId: 7,
+                    groupId: UUID(), index: 2, title: "Task", color: nil, pinned: false)
+          ])
+          let bytes = try JSONEncoder().encode(original)
+          let plan = try JSONDecoder().decode(RemoteTmuxRelaunch.self, from: bytes)
+          let row = "$7:\(marker):renamed session"
+          let matches = plan.matches(listing: "$4:\(UUID()):unrelated\r\n\(row)\r\n")
+          precondition(matches.count == 1 && matches[0].name == "renamed session")
+          precondition(matches[0].item.groupId == original.items[0].groupId)
+          precondition(plan.matches(listing: "$7:\(UUID()):replacement\n$8:\(marker):copy").isEmpty)
+          precondition(plan.matches(listing: row + "\n" + row).isEmpty)
+          SWIFT
+          swiftc -swift-version 6 Sources/RemoteTmuxSession.swift Sources/RemoteTmuxSessionListParser.swift \
+            Sources/RemoteTmuxRelaunch.swift "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/check-relaunch"
+          "$RUNNER_TEMP/check-relaunch"
       - name: Apply the verified SSH paste fix from simjak (manaflow-ai/cmux#21689)
         run: |
           set -euo pipefail
